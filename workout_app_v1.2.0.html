@@ -410,11 +410,15 @@ function undoImport() {
 
 /* =====================================================================
    Автобэкап в GitHub: после каждого сохранения данных (тренировка, ответ тренера, правка, откат)
-   приложение коммитит JSON-снимок в один файл репозитория через GitHub API. История версий — это git log файла.
+   приложение сохраняет части снимка одним коммитом через GitHub API.
    Рядом приложение кладёт задание тренера для отдельного проекта Claude (coach-prompt.md и папка coach/), а при открытии забирает
    изменения: данные с другого устройства и ответ тренера (coach-answer.json), который тот коммитит сам.
    ===================================================================== */
-const GH_DEFAULT_PATH = 'workout-backup.json';
+const GH_DEFAULT_PATH = 'backup';
+const GH_LEGACY_PATH = 'workout-backup.json';
+function legacyFolder(path) {
+  return path === GH_LEGACY_PATH ? GH_DEFAULT_PATH : path + '.parts';
+}
 const GH_PROMPT_PATH = 'coach-prompt.md';   // вход для тренера: порядок стадий и общие правила; пишет приложение
 const COACH_DATA_PATH = 'coach/data.md';    // данные для тренера; единственный файл задания, который меняется после тренировки
 const COACH_STAGE_PATHS = ['report', 'review', 'dossier', 'diagnosis', 'task', 'plan'].map((k, i) => `coach/stage-${i + 1}-${k}.md`); // правила стадий
@@ -423,13 +427,16 @@ const COACH_DOSSIER_PATH = 'coach/dossier.md'; // вывод тренера по
 const GH_INBOX_PATH = 'coach-answer.json';  // пишет тренер, читает приложение
 const GH_DELAY_MS = 3000;  // несколько сохранений подряд уходят одним коммитом
 const GH_RESYNC_MS = 60000; // при возврате на вкладку проверяем репозиторий не чаще раза в минуту
-let gh = { repo: '', token: '', path: GH_DEFAULT_PATH, sha: '', pushedHash: '', files: {}, inboxFailed: '', dirty: false, lastOk: '', lastError: '' };
+let gh = { repo: '', token: '', path: GH_DEFAULT_PATH, sha: '', inboxFailed: '', dirty: false, lastOk: '', lastError: '' };
 try { Object.assign(gh, JSON.parse(safeGet(GH_KEY) || '{}')); } catch (e) {}
+if (!Object.hasOwn(gh, 'legacyPath')) {
+  gh.legacyPath = safeGet(GH_KEY) ? gh.path : GH_LEGACY_PATH;
+  gh.path = legacyFolder(gh.legacyPath);
+}
 function saveGh() { safeSet(GH_KEY, JSON.stringify(gh)); }
 const ghOn = () => !!(gh.repo && gh.token);
 let ghTimer = null, ghBusy = false, ghSyncedAt = 0;
 
-function hashStr(str) { let h = 5381; for (let i = 0; i < str.length; i++) h = (h * 33 ^ str.charCodeAt(i)) >>> 0; return `${str.length}:${h}`; }
 function utf8ToB64(str) {
   const bytes = new TextEncoder().encode(str); let bin = '';
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
@@ -438,83 +445,166 @@ function utf8ToB64(str) {
 function b64ToUtf8(b64) { return new TextDecoder().decode(Uint8Array.from(atob(b64.replace(/\s/g, '')), c => c.charCodeAt(0))); }
 function backupJson() { return JSON.stringify(state, null, 2); }
 const coachFiles = () => buildCoachFiles(ui.promptCount);
-function ghUrl(path = gh.path) { return `https://api.github.com/repos/${gh.repo}/contents/${path.split('/').map(encodeURIComponent).join('/')}`; }
 async function ghFetch(url, opts = {}, accept = 'application/vnd.github+json') {
   const r = await fetch(url, { ...opts, cache: 'no-store', headers: { Accept: accept, Authorization: `Bearer ${gh.token}`, 'X-GitHub-Api-Version': '2022-11-28', ...(opts.headers || {}) } });
   if (r.status === 401) throw new Error('GitHub не принял токен (401) — проверьте или создайте заново');
   if (r.status === 403) throw new Error('Нет доступа (403): токену нужно право Contents: Read and write на этот репозиторий');
   return r;
 }
-// Текущий sha файла в репозитории ('' — файла ещё нет).
-async function ghRemoteSha(path = gh.path) {
-  const r = await ghFetch(ghUrl(path));
-  if (r.status === 404) return '';
-  if (!r.ok) throw new Error(`GitHub ответил ${r.status}`);
-  return (await r.json()).sha || '';
+const BACKUP_PARTS = {
+  profileEdits: 'profile.json', profileLog: 'profile-log.json',
+  requests: 'requests.json', coachInbox: 'coach-inbox.json'
+};
+function backupIds(ids, group) {
+  if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !/^[\w-]+$/.test(id)) ||
+      new Set(ids).size !== ids.length) throw new Error('Некорректные или повторяющиеся ID: ' + group);
+  return ids;
 }
-// Содержимое бэкапа в репозитории (null — файла нет).
-async function ghReadRemote() {
-  const r = await ghFetch(ghUrl(), {}, 'application/vnd.github.raw+json');
-  if (r.status === 404) return null;
-  if (!r.ok) throw new Error(`GitHub ответил ${r.status}`);
-  return JSON.parse(await r.text());
-}
-// Файл репозитория целиком: { sha, text } или null, если его нет.
-async function ghGet(path) {
-  const r = await ghFetch(ghUrl(path));
-  if (r.status === 404) return null;
-  if (!r.ok) throw new Error(`GitHub ответил ${r.status}`);
-  const j = await r.json();
-  if (j.encoding === 'base64' && j.content) return { sha: j.sha, text: b64ToUtf8(j.content) };
-  const raw = await ghFetch(ghUrl(path), {}, 'application/vnd.github.raw+json'); // файл больше 1 МБ — без content
-  if (!raw.ok) throw new Error(`GitHub ответил ${raw.status}`);
-  return { sha: j.sha, text: await raw.text() };
-}
-// Коммит одного файла. Возвращает новый sha.
-async function ghPut(path, body, sha, message) {
-  const put = (s) => ghFetch(ghUrl(path), { method: 'PUT', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message, content: utf8ToB64(body), ...(s ? { sha: s } : {}) }) });
-  let r = await put(sha);
-  // sha устарел (файл меняли с другого устройства или вручную) — берём актуальный и пишем поверх; прошлая версия остаётся в истории git.
-  // 409 бывает и когда коммиты идут подряд (несколько файлов задания тренера): ветка ещё не обновилась — ждём и повторяем.
-  for (let i = 0; i < 3 && (r.status === 409 || r.status === 422); i++) {
-    if (i) await new Promise(res => setTimeout(res, 1500 * i));
-    r = await put(await ghRemoteSha(path));
+function splitBackup(data) {
+  const snapshot = { ...data }, files = {};
+  const manifest = { format: 1, parts: [] };
+  for (const group of ['history', 'plans']) {
+    manifest[group] = backupIds(data[group].map(row => row?.id), group);
+    for (const row of data[group]) files[group + '/' + row.id + '.json'] = row;
+    delete snapshot[group];
   }
-  if (!r.ok) throw new Error(r.status === 404 ? 'Репозиторий не найден (404): проверьте имя и доступ токена' : `GitHub ответил ${r.status}`);
-  return (await r.json()).content.sha;
+  for (const [key, path] of Object.entries(BACKUP_PARTS)) {
+    if (Object.hasOwn(snapshot, key)) {
+      manifest.parts.push(key);
+      files[path] = snapshot[key];
+      delete snapshot[key];
+    }
+  }
+  files['manifest.json'] = { ...manifest, snapshot };
+  return files;
+}
+async function joinBackup(read) {
+  const manifest = await read('manifest.json');
+  if (manifest?.format !== 1 || !Array.isArray(manifest.parts) || !manifest.snapshot ||
+      manifest.parts.some(k => !Object.hasOwn(BACKUP_PARTS, k))) throw new Error('Некорректный manifest.json');
+  const data = { ...manifest.snapshot };
+  for (const group of ['history', 'plans']) {
+    data[group] = [];
+    const ids = backupIds(manifest[group], group);
+    for (let i = 0; i < ids.length; i += 5) {
+      const rows = await Promise.all(ids.slice(i, i + 5).map(async id => {
+        const path = group + '/' + id + '.json', row = await read(path);
+        if (row?.id !== id) throw new Error('ID не совпадает: ' + path);
+        return row;
+      }));
+      data[group].push(...rows);
+    }
+  }
+  for (const key of manifest.parts) data[key] = await read(BACKUP_PARTS[key]);
+  return data;
+}
+const gitApi = suffix => 'https://api.github.com/repos/' + gh.repo + suffix;
+async function gitJson(suffix, method = 'GET', body) {
+  const r = await ghFetch(gitApi(suffix), { method, ...(body ? {
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+  } : {}) });
+  if (!r.ok) {
+    if (method === 'PATCH' && (r.status === 409 || r.status === 422))
+      throw new Error('Ветка изменилась во время отправки. Нажмите «Проверить GitHub».');
+    throw new Error('GitHub ' + r.status + ': ' + (await r.json()).message);
+  }
+  return r.json();
+}
+async function ghView() {
+  const repo = await gitJson(''), branch = repo.default_branch;
+  const branchUrl = branch.split('/').map(encodeURIComponent).join('/');
+  const r = await ghFetch(gitApi('/git/ref/heads/' + branchUrl));
+  if ((r.status === 409 || r.status === 404) && repo.size === 0)
+    return { branch, branchUrl, entries: new Map(), sha: '' };
+  if (!r.ok) throw new Error('GitHub: ' + r.status);
+  const head = (await r.json()).object.sha;
+  const base = (await gitJson('/git/commits/' + head)).tree.sha;
+  const tree = await gitJson('/git/trees/' + base + '?recursive=1');
+  if (tree.truncated) throw new Error('GitHub вернул неполное дерево репозитория');
+  const entries = new Map(tree.tree.map(e => [e.path, e]));
+  const dir = entries.get(gh.path), legacy = entries.get(gh.legacyPath);
+  if (dir && (dir.type !== 'tree' || !entries.has(gh.path + '/manifest.json')))
+    throw new Error('Отсутствует ' + gh.path + '/manifest.json или путь занят');
+  return { branch, branchUrl, head, base, entries, split: !!dir, sha: dir?.sha || legacy?.sha || '' };
+}
+async function ghBlob(view, path) {
+  const entry = view.entries.get(path);
+  if (entry?.type !== 'blob') throw new Error('Отсутствует файл ' + path);
+  const r = await ghFetch(gitApi('/git/blobs/' + entry.sha), {}, 'application/vnd.github.raw+json');
+  if (!r.ok) throw new Error(path + ': GitHub ' + r.status);
+  return r.text();
+}
+async function ghReadRemote(view) {
+  if (!view.sha) return null;
+  async function read(path) {
+    const raw = await ghBlob(view, path);
+    try { return JSON.parse(raw); } catch { throw new Error('Повреждён JSON: ' + path); }
+  }
+  const data = view.split ? await joinBackup(p => read(gh.path + '/' + p)) : await read(gh.legacyPath);
+  if (!Array.isArray(data?.history) || !Array.isArray(data?.plans)) throw new Error('Некорректный бэкап');
+  return data;
+}
+async function blobSha(content) {
+  const bytes = new TextEncoder().encode(content);
+  const header = new TextEncoder().encode('blob ' + bytes.length + '\0');
+  const input = new Uint8Array(header.length + bytes.length);
+  input.set(header); input.set(bytes, header.length);
+  const digest = await crypto.subtle.digest('SHA-1', input);
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+async function ghWrite(view, parts, coach) {
+  if (view.sha !== gh.sha) throw new Error('Бэкап изменился. Нажмите «Проверить GitHub» для синхронизации.');
+  const desired = new Map(Object.entries(coach));
+  for (const [path, value] of Object.entries(parts))
+    desired.set(gh.path + '/' + path, JSON.stringify(value, null, 2) + '\n');
+  if (!view.head) {
+    // Git Database API требует первый коммит. Contents API инициализирует пустой репозиторий.
+    await gitJson('/contents/' + GH_PROMPT_PATH, 'PUT', {
+      message: 'Правила тренера', content: utf8ToB64(coach[GH_PROMPT_PATH])
+    });
+    view = await ghView();
+    if (view.sha) throw new Error('Бэкап изменился. Нажмите «Проверить GitHub».');
+  }
+  const tree = [];
+  for (const [path, content] of desired) {
+    if (view.entries.get(path)?.sha !== await blobSha(content))
+      tree.push({ path, mode: '100644', type: 'blob', content });
+  }
+  if (view.split && tree.some(entry => entry.path === gh.path + '/manifest.json')) {
+    const old = JSON.parse(await ghBlob(view, gh.path + '/manifest.json'));
+    const previous = ['history', 'plans'].flatMap(group => backupIds(old[group], group).map(id => group + '/' + id + '.json'));
+    for (const key of old.parts) previous.push(BACKUP_PARTS[key]);
+    for (const path of previous) {
+      const full = gh.path + '/' + path;
+      if (!desired.has(full) && view.entries.has(full)) tree.push({ path: full, sha: null, type: 'blob', mode: '100644' });
+    }
+  } else if (!view.split && view.sha) tree.push({ path: gh.legacyPath, sha: null, type: 'blob', mode: '100644' });
+  if (!tree.length) return view.sha;
+  const root = await gitJson('/git/trees', 'POST', { base_tree: view.base, tree });
+  const result = await gitJson('/git/trees/' + root.sha + '?recursive=1');
+  const dir = result.tree.find(e => e.path === gh.path && e.type === 'tree');
+  if (!dir) throw new Error('Не удалось проверить дерево бэкапа');
+  const commit = await gitJson('/git/commits', 'POST', {
+    message: 'Бэкап дневника и задание тренера', parents: [view.head], tree: root.sha
+  });
+  await gitJson('/git/refs/heads/' + view.branchUrl, 'PATCH', { sha: commit.sha, force: false });
+  return dir.sha;
 }
 function ghSchedule() {
   if (!ghOn()) return;
   gh.dirty = true; saveGh();
   clearTimeout(ghTimer); ghTimer = setTimeout(ghPush, GH_DELAY_MS);
 }
-async function ghPush(force = false) {
+async function ghPush(currentView) {
   if (!ghOn()) return false;
   if (ghBusy) { clearTimeout(ghTimer); ghTimer = setTimeout(ghPush, GH_DELAY_MS); return false; }
-  const body = backupJson(), hash = hashStr(body);
-  // Задание тренера — несколько файлов; коммитим только те, чей текст изменился (после тренировки это обычно один coach/data.md).
-  const files = coachFiles(); gh.files = gh.files || {};
-  const stale = Object.keys(files).filter(p => (gh.files[p] || {}).hash !== hashStr(files[p]));
-  if (!force && hash === gh.pushedHash && !stale.length) { gh.dirty = false; saveGh(); return true; }
   ghBusy = true;
   try {
-    if (force || hash !== gh.pushedHash) {
-      const last = state.history.map(h => h.date).sort().pop();
-      const message = `Бэкап: ${state.history.length} ${plural(state.history.length, 'запись', 'записи', 'записей')}${last ? `, последняя ${last}` : ''}`;
-      gh.sha = await ghPut(gh.path, body, gh.sha, message);
-      Object.assign(gh, { pushedHash: hash, dirty: hashStr(backupJson()) !== hash, lastOk: new Date().toISOString(), lastError: '' });
-      saveGh();
-    }
-    for (const p of stale) {
-      const plan = currentPlan();
-      const message = p === COACH_DATA_PATH ? `Данные для тренера${plan ? `: последний план «${plan.title || 'План'}» на ${plan.date}` : ''}` : `Правила тренера: ${p}`;
-      const sha = await ghPut(p, files[p], (gh.files[p] || {}).sha || '', message);
-      gh.files[p] = { sha, hash: hashStr(files[p]) };
-      Object.assign(gh, { lastOk: new Date().toISOString(), lastError: '' });
-      saveGh();
-      await new Promise(res => setTimeout(res, 700)); // коммиты подряд в одну ветку GitHub иногда отклоняет (409)
-    }
+    const body = backupJson(), parts = splitBackup(JSON.parse(body)), coach = coachFiles();
+    const view = currentView || await ghView();
+    gh.sha = await ghWrite(view, parts, coach);
+    Object.assign(gh, { dirty: backupJson() !== body, lastOk: new Date().toISOString(), lastError: '' });
+    saveGh();
     if (gh.dirty) ghSchedule();
     return true;
   } catch (e) {
@@ -541,22 +631,32 @@ async function ghConnect() {
   const path = $('#ghPath').value.trim().replace(/^\/+/, '') || GH_DEFAULT_PATH;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) { toast('Репозиторий в виде владелец/имя, например IgorTsalko/workout-backup'); return; }
   if (!token) { toast('Вставьте токен'); return; }
-  Object.assign(gh, { repo, token, path, sha: '', pushedHash: '', files: {}, inboxFailed: '', lastError: '' });
+  if (ghBusy) { toast('Дождитесь окончания синхронизации'); return; }
+  const legacyPath = path === gh.path ? gh.legacyPath : path.endsWith('.json') ? path : path === GH_DEFAULT_PATH ? GH_LEGACY_PATH : '';
+  const folder = path === legacyPath ? legacyFolder(path) : path;
+  if (folder.split('/').some(part => !part || part === '.' || part === '..' || part === '.git') ||
+      ['coach', GH_PROMPT_PATH, GH_INBOX_PATH, legacyPath].some(p => folder === p || folder.startsWith(p + '/'))) {
+    toast('Укажите отдельную папку для бэкапа'); return;
+  }
+  clearTimeout(ghTimer);
+  const oldSettings = { ...gh };
+  Object.assign(gh, { repo, token, path: folder, legacyPath, sha: '', inboxFailed: '', lastError: '' });
+  ghBusy = true;
   try {
-    const r = await ghFetch(`https://api.github.com/repos/${repo}`);
-    if (r.status === 404) throw new Error('Репозиторий не найден (404): проверьте имя и что токен выдан на этот репозиторий');
-    if (!r.ok) throw new Error(`GitHub ответил ${r.status}`);
-    const remote = await ghReadRemote();
-    gh.sha = remote ? await ghRemoteSha() : '';
+    const view = await ghView();
+    const remote = await ghReadRemote(view);
+    gh.sha = view.sha;
     saveGh();
-    if (remote && Array.isArray(remote.history) && hashStr(JSON.stringify(remote, null, 2)) !== hashStr(backupJson())) {
+    ghBusy = false;
+    if (remote && Array.isArray(remote.history) && JSON.stringify({ ...emptyState(), ...remote }, null, 2) !== backupJson()) {
       if (confirm(`В репозитории уже есть бэкап: ${remote.history.length} записей, ${remote.plans?.length ?? 0} планов (здесь: ${state.history.length} и ${state.plans.length}).\n\n«ОК» — взять данные из GitHub.\n«Отмена» — оставить данные этого браузера и записать их в GitHub (прошлая версия останется в истории репозитория).`)) {
-        ghApplyRemote(remote); return;
+        await ghApplyRemote(remote); return;
       }
     }
-    await ghPush(true);
+    await ghPush();
     toast(gh.lastError ? gh.lastError : 'GitHub подключён, бэкап отправлен');
   } catch (e) {
+    Object.assign(gh, oldSettings); ghBusy = false;
     gh.lastError = e.message === 'Failed to fetch' ? 'Нет связи с GitHub' : e.message; saveGh(); toast(gh.lastError);
   }
   render();
@@ -565,42 +665,46 @@ function ghApplyRemote(remote) {
   delete remote.profile;
   state = { ...emptyState(), ...remote };
   safeSet(STORE_KEY, JSON.stringify(state)); safeDel(UNDO_KEY);
-  Object.assign(gh, { pushedHash: hashStr(backupJson()), dirty: false, lastOk: new Date().toISOString(), lastError: '' }); saveGh();
+  Object.assign(gh, { dirty: false, lastOk: new Date().toISOString(), lastError: '' }); saveGh();
   toast(`Восстановлено из GitHub: ${state.history.length} записей`); render();
-  ghPush(); // промпт тренера под восстановленные данные
+  return ghPush(); // промпт тренера под восстановленные данные
 }
 async function ghRestore() {
+  if (ghBusy) { toast('Дождитесь окончания синхронизации'); return; }
+  ghBusy = true;
   try {
-    const remote = await ghReadRemote();
+    const view = await ghView();
+    const remote = await ghReadRemote(view);
     if (!remote || !Array.isArray(remote.history) || !Array.isArray(remote.plans)) { toast('В репозитории нет бэкапа этого приложения'); return; }
     if (!confirm(`Восстановить из GitHub ${remote.history.length} записей и ${remote.plans.length} планов? Текущие данные будут заменены.`)) return;
-    gh.sha = await ghRemoteSha();
-    ghApplyRemote(remote);
-  } catch (e) { toast(e.message === 'Failed to fetch' ? 'Нет связи с GitHub' : e.message); }
+    gh.sha = view.sha;
+    ghBusy = false;
+    await ghApplyRemote(remote);
+  } catch (e) { toast(e.message === 'Failed to fetch' ? 'Нет связи с GitHub' : e.message); } finally { ghBusy = false; }
 }
 // При открытии и возврате на вкладку: забираем данные, если их поменяли с другого устройства, и новый ответ тренера
 // из coach-answer.json; затем досылаем своё (несохранённый бэкап, обновлённый промпт тренера).
 async function ghSync() {
   if (!ghOn() || ghBusy) return;
   ghBusy = true; ghSyncedAt = Date.now();
-  let msg = '', tab = '';
+  let msg = '', tab = '', remote;
   try {
-    const remote = await ghGet(gh.path);
-    if (remote && remote.sha !== gh.sha) {
-      let data = null;
-      try { data = JSON.parse(remote.text); } catch (e) {}
-      if (data && Array.isArray(data.history) && Array.isArray(data.plans)) {
-        delete data.profile;
-        const next = { ...emptyState(), ...data };
-        const same = JSON.stringify(next, null, 2) === backupJson();
-        if (same || !gh.dirty || confirm(`Данные в GitHub изменились с другого устройства (${next.history.length} записей, ${next.plans.length} планов), а здесь есть неотправленные изменения (${state.history.length} и ${state.plans.length}).\n\n«ОК» — взять данные из GitHub.\n«Отмена» — оставить данные этого браузера и записать их в GitHub (прошлая версия останется в истории репозитория).`)) {
-          if (!same) { state = next; safeSet(STORE_KEY, JSON.stringify(state)); safeDel(UNDO_KEY); msg = `Данные обновлены из GitHub: ${state.history.length} ${plural(state.history.length, 'запись', 'записи', 'записей')}`; }
-          Object.assign(gh, { sha: remote.sha, pushedHash: hashStr(backupJson()), dirty: false });
-        } else gh.sha = remote.sha; // оставляем своё: следующий бэкап запишется поверх
-      }
+    remote = await ghView();
+    if (remote.sha !== gh.sha) {
+      const data = await ghReadRemote(remote);
+      if (!data) throw new Error('В репозитории отсутствует бэкап');
+      delete data.profile;
+      const next = { ...emptyState(), ...data };
+      const same = JSON.stringify(next, null, 2) === backupJson();
+      if (same || !gh.dirty || confirm(`Данные в GitHub изменились с другого устройства (${next.history.length} записей, ${next.plans.length} планов), а здесь есть неотправленные изменения (${state.history.length} и ${state.plans.length}).\n\n«ОК» — взять данные из GitHub.\n«Отмена» — оставить данные этого браузера и записать их в GitHub (прошлая версия останется в истории репозитория).`)) {
+        if (!same) { state = next; safeSet(STORE_KEY, JSON.stringify(state)); safeDel(UNDO_KEY); msg = `Данные обновлены из GitHub: ${state.history.length} ${plural(state.history.length, 'запись', 'записи', 'записей')}`; }
+        Object.assign(gh, { sha: remote.sha, dirty: false });
+      } else gh.sha = remote.sha; // оставляем своё: следующий бэкап запишется поверх
     }
-    const inbox = await ghGet(GH_INBOX_PATH);
+    const entry = remote.entries.get(GH_INBOX_PATH);
+    const inbox = entry && { sha: entry.sha };
     if (inbox && inbox.sha !== (state.coachInbox || {}).sha && inbox.sha !== gh.inboxFailed) {
+      inbox.text = await ghBlob(remote, GH_INBOX_PATH);
       try { ({ msg, tab } = applyInbox(inbox)); gh.inboxFailed = ''; }
       catch (e) { gh.inboxFailed = inbox.sha; msg = `Ответ тренера из GitHub не загружен: ${e.message}`; }
     }
@@ -610,7 +714,7 @@ async function ghSync() {
   } finally { ghBusy = false; }
   if (msg) toast(msg);
   if (tab) setTab(tab); else if (msg || ui.tab === 'settings') render();
-  ghPush();
+  if (!gh.lastError) await ghPush(remote);
 }
 
 /* =====================================================================
@@ -2006,7 +2110,7 @@ function buildCoachFiles(count) {
       `| \`${COACH_DOSSIER_PATH}\` | в начале чата | досье — твой вывод по всей истории; пишешь его ты (правила — в файле стадии 3) |`,
       `| \`${stagePath(1)}\` … \`${stagePath(6)}\` | каждый перед своей стадией | правила одной стадии и форма её вывода |`,
       `| \`${COACH_FINAL_PATH}\` | по моей команде «финал» | формат финального JSON и что записать в репозиторий |`,
-      `| \`${gh.path || GH_DEFAULT_PATH}\` | только при пересборке досье или если нужно что-то старое | все данные приложения, только читать |`,
+      `| \`${gh.path}/manifest.json\` | только при пересборке досье или если нужно что-то старое | порядок ID; записи в history/<id>.json, планы в plans/<id>.json рядом с манифестом, только читать |`,
       `Писать ты можешь только в \`${GH_INBOX_PATH}\` и \`${COACH_DOSSIER_PATH}\`, и только в финале. Остальные файлы пишет приложение.`
     ].join('\n'),
     [
@@ -2162,13 +2266,13 @@ function buildCoachFiles(count) {
     [
       `## Сверка с приложением`,
       `До правки сравни «Учтено по» в шапке со списком «Все записи в приложении» из «Сводки». В норме дата в шапке равна дате последней записи: тренировки из этого чата в приложении ещё нет.`,
-      `- В приложении есть записи позже «Учтено по» (я внёс или поправил тренировку вручную) — сначала дополни досье по ним из «Последних записей», а если их там нет, из \`${gh.path || GH_DEFAULT_PATH}\`.`,
+      `- В приложении есть записи позже «Учтено по» (я внёс или поправил тренировку вручную) — сначала дополни досье по ним из «Последних записей», а если их там нет, прочитай записи history/<id>.json по списку из \`${gh.path}/manifest.json\`.`,
       `- «Учтено по» позже последней записи в приложении (я откатил загрузку ответа) — убери из досье то, что внесла откатанная тренировка, и скажи мне об этом.`,
       `- Нашёл расхождение — одной строкой напиши в выводе стадии, что поправил.`
     ].join('\n'),
     [
       `## Пересборка`,
-      `Если файла досье нет или я прошу «пересобери досье» — собери его с нуля по формату выше: прочитай \`${gh.path || GH_DEFAULT_PATH}\` (history — записи, plans — планы), цифры по упражнениям возьми из «Прогресса по упражнениям», а путь каждого упражнения — из записей. «Прогноз на выданный план» при пересборке составь по последнему выданному плану, «Стратегию» — по цели из «Обо мне» и твоим постоянным рекомендациям. Полное досье покажи по запросу.`
+      `Если файла досье нет или я прошу «пересобери досье» — собери его с нуля по формату выше: прочитай \`${gh.path}/manifest.json\` и перечисленные в нём файлы history/<id>.json и plans/<id>.json, цифры по упражнениям возьми из «Прогресса по упражнениям», а путь каждого упражнения — из записей. «Прогноз на выданный план» при пересборке составь по последнему выданному плану, «Стратегию» — по цели из «Обо мне» и твоим постоянным рекомендациям. Полное досье покажи по запросу.`
     ].join('\n'),
     [
       `## Рабочий вывод стадии 3 (подробности по запросу)`,
@@ -2712,7 +2816,7 @@ function viewSettings() {
   </div>
   <div class="card">
     <h3>Автобэкап в GitHub</h3>
-    <p class="small" style="margin-top:0">После каждого сохранения (тренировка, ответ тренера, правка, откат) данные сами коммитятся в файл <code>${esc(gh.path)}</code> вашего репозитория. Каждая версия остаётся в истории git.</p>
+    <p class="small" style="margin-top:0">После каждого сохранения (тренировка, ответ тренера, правка, откат) данные сами коммитятся в папку <code>${esc(gh.path)}</code> вашего репозитория. Каждая версия остаётся в истории git.</p>
     <p class="small">${ghStatusHtml()}</p>
     ${ghOn() ? `<p class="small muted">Репозиторий: <a href="https://github.com/${esc(gh.repo)}/commits/HEAD/${esc(gh.path)}" target="_blank" rel="noopener">${esc(gh.repo)}</a></p>
     <p class="small">При открытии приложение забирает из репозитория изменения с другого устройства и ответ тренера из <code>${GH_INBOX_PATH}</code>, а рядом кладёт задание тренера для отдельного проекта Claude: <code>${GH_PROMPT_PATH}</code> и файлы стадий в папке <code>coach/</code>.${state.coachInbox ? ` Последний ответ тренера из GitHub загружен ${fmtStamp(state.coachInbox.at)}.` : ''}${gh.inboxFailed ? ` <span style="color:var(--bad)">⚠ Последний <code>${GH_INBOX_PATH}</code> не загружен: в нём ошибка. Попросите тренера записать его заново.</span>` : ''}</p>
@@ -2727,7 +2831,7 @@ function viewSettings() {
       <li>Вставьте имя репозитория и токен ниже. Токен хранится только в этом браузере и в бэкап не попадает.</li></ol></details>
     <label class="f">Репозиторий (владелец/имя)<input id="ghRepo" value="${esc(gh.repo)}" placeholder="IgorTsalko/workout-backup" autocomplete="off"></label>
     <label class="f">Токен<input id="ghToken" type="password" placeholder="github_pat_…" autocomplete="off"></label>
-    <label class="f">Файл в репозитории<input id="ghPath" value="${esc(gh.path)}"></label>
+    <label class="f">Папка бэкапа в репозитории<input id="ghPath" value="${esc(gh.path)}"></label>
     <div class="row" style="margin-top:8px"><button class="btn primary" data-act="gh-connect">Подключить</button></div>`}
   </div>
   <div class="card">
@@ -3225,12 +3329,13 @@ document.addEventListener('click', async (e) => {
     case 'export-json': download(`workout-backup-${todayIso()}.json`, JSON.stringify(state, null, 2), 'application/json'); break;
     case 'import-json': $('#fileInput').click(); break;
     case 'gh-connect': b.disabled = true; await ghConnect(); break;
-    case 'gh-push': b.disabled = true; toast(await ghPush(true) ? 'Бэкап отправлен в GitHub' : gh.lastError); break;
+    case 'gh-push': b.disabled = true; toast(await ghPush() ? 'Бэкап отправлен в GitHub' : gh.lastError); break;
     case 'gh-restore': await ghRestore(); break;
     case 'gh-sync': b.disabled = true; await ghSync(); if (!gh.lastError) toast('Проверил GitHub'); break;
     case 'gh-off':
-      if (confirm('Отключить автобэкап в GitHub? Токен удалится из этого браузера, файл в репозитории останется.')) {
-        gh = { repo: gh.repo, token: '', path: gh.path, sha: '', pushedHash: '', files: {}, inboxFailed: '', dirty: false, lastOk: '', lastError: '' }; saveGh(); render();
+      if (ghBusy) { toast('Дождитесь окончания синхронизации'); break; }
+      if (confirm('Отключить автобэкап в GitHub? Токен удалится из этого браузера, бэкап останется в репозитории.')) {
+        gh = { repo: gh.repo, token: '', path: gh.path, legacyPath: gh.legacyPath, sha: '', inboxFailed: '', dirty: false, lastOk: '', lastError: '' }; saveGh(); render();
       }
       break;
     case 'load-seed':
