@@ -418,10 +418,18 @@ function undoHtml() {
 function undoImport() {
   const u = getUndo();
   if (!u) return;
-  if (!confirm('Вернуть данные к состоянию до последней загрузки ответа тренера? Запись о тренировке, новый план и правки «Обо мне» из этого ответа удалятся. Изменения, сделанные после загрузки, тоже пропадут.')) return;
+  const history = ghOn() ? state.history : null;
+  const plansBeforeUndo = state.plans;
+  const scope = history ? 'Новый план и правки «Обо мне» из ответа удалятся. Записи в GitHub сохранятся.'
+    : 'Запись о тренировке, новый план и правки «Обо мне» из ответа удалятся.';
+  if (!confirm('Вернуть данные к состоянию до последней загрузки ответа тренера? ' + scope)) return;
   const inbox = state.coachInbox; // ответ из GitHub после отката не загружаем повторно
   try { state = { ...emptyState(), ...JSON.parse(u.state) }; } catch (e) { toast('Не удалось откатить: снимок повреждён'); return; }
-  migrateHistoryIds();
+  if (history) {
+    state.history = history;
+    const savedPlanIds = new Set(state.plans.map(plan => plan.id));
+    state.plans.unshift(...plansBeforeUndo.filter(plan => !savedPlanIds.has(plan.id) && history.some(row => row.planId === plan.id)));
+  } else migrateHistoryIds();
   if (inbox) state.coachInbox = inbox;
   save();
   safeDel(UNDO_KEY);
@@ -484,7 +492,6 @@ function backupIds(ids, group) {
 function splitBackup(data) {
   const { history, plans, ...snapshot } = data;
   const files = {};
-  for (const row of dateHistory(history)) files['history/' + row.date + '.json'] = row;
   for (const row of plans) files['plans/' + row.id + '.json'] = row;
   const parts = [];
   for (const [key, path] of Object.entries(BACKUP_PARTS)) {
@@ -511,7 +518,8 @@ async function joinBackup(read, historyPaths) {
     for (let i = 0; i < ids.length; i += 5) {
       const rows = await Promise.all(ids.slice(i, i + 5).map(async id => {
         const path = group + '/' + id + '.json', row = await read(path);
-        if (row?.id !== id) throw new Error('ID не совпадает: ' + path);
+        if (row?.id !== id || (current && group === 'history' && row.date !== id))
+          throw new Error('Имя файла, ID или дата не совпадает: ' + path);
         return row;
       }));
       data[group].push(...rows);
@@ -563,13 +571,32 @@ async function ghReadRemote(view) {
     const raw = await ghBlob(view, path);
     try { return JSON.parse(raw); } catch { throw new Error('Повреждён JSON: ' + path); }
   }
-  const historyPaths = view.dated ? [...view.entries.values()]
+  const historyPaths = [...view.entries.values()]
     .filter(entry => entry.type === 'blob' && entry.path.startsWith(gh.path + '/'))
     .map(entry => entry.path.slice(gh.path.length + 1))
     .filter(path => /^history\/\d{4}-\d{2}-\d{2}\.json$/.test(path))
-    .sort() : undefined;
-  const data = view.split ? await joinBackup(p => read(gh.path + '/' + p), historyPaths) : await read(gh.legacyPath);
+    .sort();
+  const data = view.split ? await joinBackup(p => read(gh.path + '/' + p), view.dated ? historyPaths : undefined)
+    : await read(gh.legacyPath);
   if (!Array.isArray(data?.history) || !Array.isArray(data?.plans)) throw new Error('Некорректный бэкап');
+  if (!view.dated && historyPaths.length) {
+    const dated = await Promise.all(historyPaths.map(async path => {
+      const row = await read(gh.path + '/' + path);
+      if (path !== 'history/' + row.date + '.json' || row.id !== row.date)
+        throw new Error('Имя файла, ID или дата не совпадает: ' + path);
+      return row;
+    }));
+    const rows = new Map(data.history.map(row => [row.date, row]));
+    for (const row of dated) rows.set(row.date, row);
+    data.history = [...rows.values()];
+  }
+  data.history = data.history.map(row => {
+    if (!row.completed_workout) return row;
+    const plan = data.plans.find(item => item.id === row.planId);
+    if (row.planId && !plan) throw new Error('Не найден план для тренировки ' + row.date);
+    const workout = normalizeLog({ ...row.completed_workout, date: row.date }, plan);
+    return { ...workout, createdAt: row.createdAt };
+  });
   data.history = dateHistory(data.history).sort((a, b) => a.date.localeCompare(b.date));
   return data;
 }
@@ -584,8 +611,15 @@ async function blobSha(content) {
 async function ghWrite(view, parts, coach) {
   if (view.sha !== gh.sha) throw new Error('Бэкап изменился. Нажмите «Проверить GitHub» для синхронизации.');
   const desired = new Map(Object.entries(coach));
-  for (const [path, value] of Object.entries(parts))
-    desired.set(gh.path + '/' + path, JSON.stringify(value, null, 2) + '\n');
+  const prefix = gh.path + '/';
+  const indexPath = view.split && !view.dated ? 'manifest.json' : 'state.json';
+  const old = view.split ? JSON.parse(await ghBlob(view, prefix + indexPath)) : null;
+  if (indexPath === 'manifest.json')
+    parts = { ...parts, 'manifest.json': { ...parts['state.json'], format: 1, history: old.history } };
+  for (const [path, value] of Object.entries(parts)) {
+    if (indexPath === 'manifest.json' && path === 'state.json') continue;
+    desired.set(prefix + path, JSON.stringify(value, null, 2) + '\n');
+  }
   if (!view.head) {
     // Git Database API требует первый коммит. Contents API инициализирует пустой репозиторий.
     await gitJson('/contents/' + GH_PROMPT_PATH, 'PUT', {
@@ -599,27 +633,17 @@ async function ghWrite(view, parts, coach) {
     if (view.entries.get(path)?.sha !== await blobSha(content))
       tree.push({ path, mode: '100644', type: 'blob', content });
   }
-  if (view.split) {
-    const prefix = gh.path + '/';
-    const indexPath = view.dated ? 'state.json' : 'manifest.json';
-    const old = JSON.parse(await ghBlob(view, prefix + indexPath));
+  if (old) {
     const previous = backupIds(old.plans, 'plans').map(id => 'plans/' + id + '.json');
-    if (view.dated) {
-      for (const [path, entry] of view.entries) {
-        if (entry.type === 'blob' && path.startsWith(prefix) &&
-            /^history\/\d{4}-\d{2}-\d{2}\.json$/.test(path.slice(prefix.length)))
-          previous.push(path.slice(prefix.length));
-      }
-    } else {
-      previous.push('manifest.json', ...backupIds(old.history, 'history').map(id => 'history/' + id + '.json'));
-    }
     for (const key of old.parts) previous.push(BACKUP_PARTS[key]);
     for (const path of previous) {
       const full = prefix + path;
       if (!desired.has(full) && view.entries.has(full))
         tree.push({ path: full, sha: null, type: 'blob', mode: '100644' });
     }
-  } else if (view.sha) tree.push({ path: gh.legacyPath, sha: null, type: 'blob', mode: '100644' });
+  } else if (view.sha) {
+    throw new Error('Требуется перенос старого общего файла в отдельные файлы истории');
+  }
   if (!tree.length) return view.sha;
   const root = await gitJson('/git/trees', 'POST', { base_tree: view.base, tree });
   const result = await gitJson('/git/trees/' + root.sha + '?recursive=1');
@@ -694,7 +718,11 @@ async function ghConnect() {
         await ghApplyRemote(remote); return;
       }
     }
-    await ghPush();
+    if (remote) {
+      state.history = remote.history;
+      safeSet(STORE_KEY, JSON.stringify(state));
+    }
+    await ghSync();
     toast(gh.lastError ? gh.lastError : 'GitHub подключён, бэкап отправлен');
   } catch (e) {
     Object.assign(gh, oldSettings); ghBusy = false;
@@ -723,11 +751,16 @@ async function ghSync() {
       if (!data) throw new Error('В репозитории отсутствует бэкап');
       delete data.profile;
       const next = { ...emptyState(), ...data };
+      gh.inboxFailed = '';
       const same = JSON.stringify(next, null, 2) === backupJson();
-      if (same || !gh.dirty || confirm(`Данные в GitHub изменились с другого устройства (${next.history.length} записей, ${next.plans.length} планов), а здесь есть неотправленные изменения (${state.history.length} и ${state.plans.length}).\n\n«ОК» — взять данные из GitHub.\n«Отмена» — оставить данные этого браузера и записать их в GitHub (прошлая версия останется в истории репозитория).`)) {
+      if (same || !gh.dirty || confirm(`Данные в GitHub изменились (${next.history.length} записей, ${next.plans.length} планов), а здесь есть неотправленные изменения (${state.history.length} и ${state.plans.length}).\n\n«ОК» — взять данные из GitHub.\n«Отмена» — оставить данные этого браузера и записать их в GitHub (прошлая версия останется в истории репозитория).`)) {
         if (!same) { state = next; safeSet(STORE_KEY, JSON.stringify(state)); safeDel(UNDO_KEY); msg = `Данные обновлены из GitHub: ${state.history.length} ${plural(state.history.length, 'запись', 'записи', 'записей')}`; }
         Object.assign(gh, { sha: remote.sha, dirty: false });
-      } else gh.sha = remote.sha; // оставляем своё: следующий бэкап запишется поверх
+      } else {
+        state.history = next.history;
+        safeSet(STORE_KEY, JSON.stringify(state));
+        gh.sha = remote.sha;
+      }
     }
     const entry = remote.entries.get(GH_INBOX_PATH);
     const inbox = entry && { sha: entry.sha };
@@ -1259,8 +1292,10 @@ function firstNum(v) { const m = String(v ?? '').match(/\d+([.,]\d+)?/); return 
 
 // Пожелания записи по пунктам: wishList (insist у каждого) или старый формат — одна строка с общим insist.
 function wishItems(h) {
-  if (Array.isArray(h.wishList) && h.wishList.length) return h.wishList;
-  return h.wishes ? [{ text: h.wishes, insist: !!h.insist }] : [];
+  const wishes = Array.isArray(h.wishList) && h.wishList.length ? h.wishList
+    : h.wishes ? [{ text: h.wishes, insist: !!h.insist }] : [];
+  const canceled = state?.canceledHistoryWishes?.[h.date];
+  return canceled ? wishes.map(w => canceled.includes(w.text) ? { ...w, insist: false } : w) : wishes;
 }
 function wishesHtml(d) {
   return `<label class="f">Пожелания к следующей тренировке (что хочется добавить, убрать, изменить)<textarea data-f="wishes" placeholder="Например: хочу больше нагрузки на трапецию; надоели подтягивания">${esc(d.wishes || '')}</textarea></label>
@@ -1365,6 +1400,7 @@ function scaleHtml(field, values, val, suffix = '') {
 
 function saveLog() {
   const d = draft;
+  if (ghOn()) return toast('Запись хранится в GitHub и правится через тренера');
   if (!d.date) return toast('Укажите дату');
   const idx = state.history.findIndex(h => h.id === d.id);
   if (idx < 0) return toast('Запись для правки не найдена');
@@ -1437,10 +1473,10 @@ function viewHistory() {
       html += `<details style="margin-top:6px"><summary>План и рекомендация Claude к этой тренировке</summary>
         <div class="small" style="margin-top:4px">${p.recommendation ? esc(p.recommendation) : ''}</div></details>`;
     }
-    html += `<div class="row" style="margin-top:8px">
+    if (!ghOn()) html += `<div class="row" style="margin-top:8px">
         <button class="btn sm" data-act="edit-entry" data-id="${h.id}">Редактировать</button>
-        <button class="btn sm danger" data-act="del-entry" data-id="${h.id}">Удалить</button></div>
-      </div></div></div>`;
+        <button class="btn sm danger" data-act="del-entry" data-id="${h.id}">Удалить</button></div>`;
+    html += `</div></div></div>`;
   }
   return html;
 }
@@ -1930,6 +1966,7 @@ function buildCoachFiles(count) {
   sec('plan');
   if (plan) {
     const used = state.history.some(h => h.planId === plan.id);
+    L.push(`ID последнего выданного плана: \`${plan.id}\``);
     L.push(`## Последний выданный план (${plan.date || 'без даты'}${used ? '' : ', ещё не выполнен'}): «${plan.title || ''}», ~${fmtMin(planItems(plan).total)} мин по расчёту приложения`);
     // Номера те же, что на экране и в картинке плана: 1 — разминка, 2…, части суперсета — 5А, 5Б, последний — заминка.
     planList(plan).forEach((ex, i) => {
@@ -2120,7 +2157,7 @@ function buildCoachFiles(count) {
   L.push('```');
   L.push(`Правила для JSON: rationale — согласованное на стадии 6 обоснование для каждого рабочего упражнения и каждой части суперсета. notes — подсказки для выполнения. weight — число в кг (0 = собственный вес, null = вес подобрать на месте — только для нового упражнения; известный вес пиши числом; для гантелей — вес одной гантели); reps — число или строка-диапазон ("8-10"); unit — "reps" или "sec"; rpe — целевая тяжесть в процентах (50–100); rest_sec — отдых между подходами; rest_after_sec — необязательный отдых после упражнения перед следующим, когда после него нужно больше, чем rest_between_exercises_sec (например, 180 после гака); суперсет — отдельный пункт с type "superset": rounds — число кругов, rest_sec — отдых после круга, parts — упражнения, которые делаются подряд без отдыха (в истории они помечены как «суперсет 5А/5Б»); sets_detail — полный список подходов, когда веса или повторы различаются или есть разминочные подходы (warmup: true), тогда sets = число рабочих подходов. sets_detail можно и в части суперсета: разминочные подходы части делаются до первого круга, а рабочих подходов в нём ровно столько, сколько кругов (первый рабочий — в первом круге и т. д.). Всё, что меняет подходы (вес первого круга, разминочный подход), — только в sets_detail, не в notes: иначе приложение посчитает время и запишет тренировку неверно. change — короткая пометка до четырёх слов, что изменилось относительно прошлого раза ("+2.5 кг", "+1 повтор", "−1 подход", "новое", "без изменений"); объяснение — в notes. Используй те же названия упражнений, что и в истории, чтобы я мог отслеживать прогресс; одно название — одно упражнение: подходы без веса перед рабочими с весом — это разминочные (warmup: true) того же упражнения, а не новое название. Разминка и заминка — первый и последний пункты exercises с kind "warmup"/"cooldown" и duration_min; в нумерации плана они тоже считаются (разминка — №1, заминка — последний номер); одно и то же действие не стоит и в разминке, и в заминке. Время тренировки приложение считает само: подход ≈ 3 сек на повтор + 10 сек (30–90 сек), разминочный подход + 1 мин отдыха, rest_sec между рабочими подходами, rest_between_exercises_sec (или rest_after_sec упражнения) между упражнениями, переход между частями суперсета 15 сек, плюс разминка и заминка. По этому расчёту тренировка не дольше ${P.sessionMinutes + TIME_SLACK_MIN} мин. brief — единственный блок, который я вижу на экране плана сразу (итог, рекомендация, warnings, ответы и разбор пожеланий там свёрнуты): зачем эта тренировка и на что обратить внимание в зале, 1–3 коротких предложения, не больше ~300 знаков, без пересказа summary и списка упражнений. wishes_review — по одному пункту на каждое пожелание из моего текста; из обсуждения — только решения, которые меняют план, близкие объединяй; reason — одна-две фразы (пустой массив, если пожеланий нет); decision — строго одно из четырёх значений. «Принято по настоянию» в wishes_review и insist: true у этого пожелания в completed_workout.wishes должны совпадать. answers — мои вопросы из текста и твои итоговые ответы с учётом обсуждения (пустой массив, если вопросов не было): приложение сохранит их рядом с планом. Приложение проверяет план при загрузке: одно упражнение дважды (в том числе в разминке или заминке и в основной части), упражнение из «Не предлагать», суперсетов больше лимита, время больше ${P.sessionMinutes + TIME_SLACK_MIN} мин — ошибка, я увижу предупреждение и верну план тебе.`);
   L.push(`Правила для profile_update: это твои правки в разделе «Обо мне» — ты мой тренер и ведёшь эти данные. Поля: ${PROFILE_FIELDS.map(([k, l]) => `${snakeKey(k)} (${l.toLowerCase()})`).join(', ')}, а также числа session_minutes (ориентир длительности, мин) и max_supersets (лимит суперсетов в плане). Значение текстового поля — полный новый текст, он заменит старый целиком, поэтому сохрани из старого всё, что остаётся верным. avoid — упражнения и приёмы, которые мне не предлагать (я отказался, не делаю, не нравится), с причиной в скобках, если она есть; likes — что мне нравится и что я хочу оставить; дописывай в них, ничего не теряя. recommendations — только твои постоянные правила, которые действуют во всех следующих тренировках (отдых, разминка, порядок упражнений, техника, восстановление, питание), не больше ~15 коротких пунктов; без цифр по конкретным упражнениям, дат и «следующий раз 59 кг»: вес, повторы и RPE решаются таблицей прогресса каждый раз заново, а в recommendations такие цифры устаревают и начинают противоречить «Правилам прогрессии» — если они там уже есть, при ближайшем profile_update убери их, оставив только правила; то, что касается только следующей тренировки, пиши в recommendation. coach_errors — журнал твоих ошибок: когда я исправил план или написал, что он был составлен неверно, допиши строку «ГГГГ-ММ-ДД — ошибка — правило» (правило такое, чтобы его можно было проверить да/нет на самопроверке) и сохрани прежние строки, одинаковые правила объединяй, держи не больше ~12 строк; в recommendations ошибки не пиши. weight_steps — какие веса есть в зале; уточнил шаг — допиши. Включай только поля, по которым в этом чате появился новый факт, — обычно одно-два; когда менять нечего — не включай profile_update вообще. Меняй, когда для этого есть причина: я сообщил о новой боли или травме, ограничение снято, сменились расписание или цель, я отказался от упражнения, ты выработал правило по отдыху. reason — коротко, почему меняешь.`);
-  L.push(`Правила для completed_workout: это запись о тренировке из моего текста, приложение сохранит её в историю без ручной правки, поэтому ничего не выдумывай. date — дата тренировки: если я её не назвал и она не очевидна, спроси на стадии 1; если так и не выяснили — сегодня и пометка в assumptions. status: "done" — тренировка была (хотя бы частично), "skipped" — пропуск, "sick" — болезнь; для skipped/sick причина в reason, exercises пустой. В exercises — каждое упражнение плана по номеру tag ("2", "5А"; у суперсета — каждая часть отдельно), название и план приложение подставит само по номеру. Разминку и заминку (первый и последний номера) в exercises не включай; если я про них что-то написал (пропустил, сократил), отметь это в общих notes записи. as_planned: true — сделано как в плане (и если я про упражнение ничего не сказал — тоже as_planned, но отметь это в assumptions). «Сделал» про упражнение означает as_planned: true. Пропуск фиксируй только по моему явному сообщению. Если я изменил только рабочие подходы, включи в sets также плановые разминочные с warmup: true. Если я явно пропустил разминочный подход, включи его с warmup: true и done: false. Если что-то отличалось — sets: полный список фактически сделанных подходов {weight, reps, warmup?, done?} с фактическим весом каждого подхода (разный вес по подходам — разные подходы, а не одна цифра и пояснение в notes); невыполненные рабочие подходы не включай. skipped: true — упражнение не делал. Упражнение не из плана — tag null и name (то же название, что в истории, если оно там есть). rpe — тяжесть упражнения в процентах, только если я её назвал или явно описал (например, «до отказа» = 100). wellbeing — самочувствие 1–5, effort — общая тяжесть тренировки в %, duration — минуты, sleep — часы сна; чего нет в тексте — null. bodyweight — только утренний вес натощак (по нему строится динамика); вес после тренировки, вечером или «примерно» — bodyweight null, а цифру с пояснением — в notes. wishes — список пожеланий к следующей тренировке только из моего текста «Как прошла тренировка», каждое отдельно: { "text": "...", "insist": true|false }, insist — по каждому пожеланию отдельно (см. «Мои пожелания»). То, о чём мы договорились в обсуждении, в wishes не добавляй: решения — в wishes_review и в план, постоянные отказы и предпочтения — в profile_update (avoid, likes). Если в тексте нет описания тренировки, а есть только пожелания, — не включай completed_workout, а пожелания верни отдельным полем верхнего уровня request: { "text": "...", "insist": true|false }. assumptions — всё, что пришлось додумать или что могло быть понято двояко (пустой массив, если всё ясно).`);
+  L.push(`Правила для completed_workout: это запись о тренировке из моего текста, она попадёт в отдельный файл истории, поэтому ничего не выдумывай. date — дата тренировки: если я её не назвал и она не очевидна, спроси на стадии 1; если так и не выяснили — сегодня и пометка в assumptions. status: "done" — тренировка была (хотя бы частично), "skipped" — пропуск, "sick" — болезнь; для skipped/sick причина в reason, exercises пустой. В exercises — каждое упражнение плана по номеру tag ("2", "5А"; у суперсета — каждая часть отдельно), название и план приложение подставит само по номеру. Разминку и заминку (первый и последний номера) в exercises не включай; если я про них что-то написал (пропустил, сократил), отметь это в общих notes записи. as_planned: true — сделано как в плане (и если я про упражнение ничего не сказал — тоже as_planned, но отметь это в assumptions). «Сделал» про упражнение означает as_planned: true. Пропуск фиксируй только по моему явному сообщению. Если я изменил только рабочие подходы, включи в sets также плановые разминочные с warmup: true. Если я явно пропустил разминочный подход, включи его с warmup: true и done: false. Если что-то отличалось — sets: полный список фактически сделанных подходов {weight, reps, warmup?, done?} с фактическим весом каждого подхода (разный вес по подходам — разные подходы, а не одна цифра и пояснение в notes); невыполненные рабочие подходы не включай. skipped: true — упражнение не делал. Упражнение не из плана — tag null и name (то же название, что в истории, если оно там есть). rpe — тяжесть упражнения в процентах, только если я её назвал или явно описал (например, «до отказа» = 100). wellbeing — самочувствие 1–5, effort — общая тяжесть тренировки в %, duration — минуты, sleep — часы сна; чего нет в тексте — null. bodyweight — только утренний вес натощак (по нему строится динамика); вес после тренировки, вечером или «примерно» — bodyweight null, а цифру с пояснением — в notes. wishes — список пожеланий к следующей тренировке только из моего текста «Как прошла тренировка», каждое отдельно: { "text": "...", "insist": true|false }, insist — по каждому пожеланию отдельно (см. «Мои пожелания»). То, о чём мы договорились в обсуждении, в wishes не добавляй: решения — в wishes_review и в план, постоянные отказы и предпочтения — в profile_update (avoid, likes). Если в тексте нет описания тренировки, а есть только пожелания, — не включай completed_workout, а пожелания верни отдельным полем верхнего уровня request: { "text": "...", "insist": true|false }. assumptions — всё, что пришлось додумать или что могло быть понято двояко (пустой массив, если всё ясно).`);
 
   // ---- Раскладка по файлам ----
   const J = (...keys) => keys.map(k => (F[k] || []).join('\n').trim()).filter(Boolean).join('\n\n');
@@ -2140,8 +2177,8 @@ function buildCoachFiles(count) {
       `| \`${COACH_DOSSIER_PATH}\` | в начале чата | досье — твой вывод по всей истории; пишешь его ты (правила — в файле стадии 3) |`,
       `| \`${stagePath(1)}\` … \`${stagePath(6)}\` | каждый перед своей стадией | правила одной стадии и форма её вывода |`,
       `| \`${COACH_FINAL_PATH}\` | по моей команде «финал» | формат финального JSON и что записать в репозиторий |`,
-      `| \`${gh.path}/history/\` | при пересборке досье или если нужна старая запись | записи по дате в файлах ГГГГ-ММ-ДД.json; связанные планы в plans/<id>.json, только читать |`,
-      `Писать ты можешь только в \`${GH_INBOX_PATH}\` и \`${COACH_DOSSIER_PATH}\`, и только в финале. Остальные файлы пишет приложение.`
+      `| \`${gh.path}/history/\` | при пересборке досье или если нужна старая запись | записи по дате в файлах ГГГГ-ММ-ДД.json; подходы по номерам в completed_workout сверяй с plans/<id>.json по planId |`,
+      `В финале ты записываешь \`${GH_INBOX_PATH}\`, \`${COACH_DOSSIER_PATH}\` и, если описана тренировка, один файл по её дате в \`${gh.path}/history/\`. Остальные файлы пишет приложение.`
     ].join('\n'),
     [
       `## Стадии первого ответа`,
@@ -2398,10 +2435,11 @@ function buildCoachFiles(count) {
     [
       `# Финал`,
       `Только когда я явно скажу «финал», «давай JSON», «формируй JSON» или так же однозначно попрошу итог для приложения, — ещё раз пройди самопроверку из \`${stagePath(6)}\` целиком, затем выдай одну строку текста и один блок \`\`\`json по формату ниже, ровно с тем планом, о котором мы договорились. Если какой-то вопрос так и остался открытым, реши его сам и напиши об этом в warnings.`,
-      `Финал через репозиторий: одним коммитом прямо в основную ветку${repoName}, без веток и pull request, запиши два файла. Если одним коммитом не получается (запись через GitHub по одному файлу) — сначала досье, потом ответ.`,
-      `1. \`${GH_INBOX_PATH}\` в корне — тот же JSON (только JSON, без текста вокруг), файл перезаписывается целиком. Приложение подхватит ответ, когда я его открою: проверит план, запишет тренировку в историю и покажет план на главной вкладке.`,
+      `Финал через репозиторий: запиши файлы в основную ветку${repoName} одним коммитом. Если файлы можно записать только по отдельности, запиши тренировку первой, досье вторым, ответ последним.`,
+      `1. Если в ответе есть completed_workout, запиши один файл \`${gh.path}/history/ГГГГ-ММ-ДД.json\`. JSON файла содержит id и date, оба равны completed_workout.date, createdAt (время записи в ISO 8601), planId (ID плана, по которому выполнена тренировка, из coach/data.md, или null для тренировки без плана) и completed_workout (тот же объект, что в ответе). Без плана укажи явно названия упражнений и подходы. Для исправления существующей тренировки сохрани исходные planId и createdAt. Без явного исправления уже существующий файл не заменяй. Если completed_workout отсутствует, историю не меняй.`,
       `2. \`${COACH_DOSSIER_PATH}\` — досье целиком, по формату и правилам из \`${stagePath(3)}\`: с правками стадии 3, со стратегией по итогу стадии 4, с уточнениями о прошедшей тренировке из обсуждения и с разделом «Прогноз на выданный план», переписанным под согласованный план.`,
-      `Остальные файлы репозитория не меняй: их пишет приложение. Если после финала я попрошу исправить план, перезапиши оба файла целиком и добавь в JSON поле "correction": true — тогда приложение заменит прошлый ответ из этого чата, а не добавит второй.`
+      `3. \`${GH_INBOX_PATH}\` в корне — финальный JSON целиком. Приложение загрузит тренировку из истории и покажет новый план. Для исправления последнего ответа добавь "correction": true в ответ. Меняй файл тренировки только при правке самой тренировки.`,
+      `Остальные файлы репозитория обновляет приложение.`
     ].join('\n'),
     [`## Что учесть в финале`, misc[2], misc[6]].filter(Boolean).join('\n'),
     J('format')
@@ -2698,13 +2736,11 @@ function planIssues(plan, entry = null) {
 }
 // Что в ответе тренера: запись о тренировке, новый план, правки «Обо мне», пожелания без тренировки, замечания проверки.
 function parseCoachAnswer(o) {
-  // Сначала тренировка: её номера относятся к плану, который был текущим до этого ответа.
-  const c = o.completed_workout || o.completedWorkout;
-  const entry = c ? normalizeLog(c, currentPlan()) : null;
+  const hasWorkout = !!(o.completed_workout || o.completedWorkout);
   const upd = o.profile_update || o.profileUpdate || null;
-  const plan = o.next_workout || o.nextWorkout || o.workout || o.exercises || (!entry && !upd) ? normalizePlan(o) : null;
-  const request = !entry && o.request && o.request.text ? { text: String(o.request.text).trim(), insist: !!o.request.insist } : null;
-  return { entry, upd, plan, request, issues: plan ? planIssues(plan, entry) : [] };
+  const plan = o.next_workout || o.nextWorkout || o.workout || o.exercises || (!hasWorkout && !upd) ? normalizePlan(o) : null;
+  const request = !hasWorkout && o.request && o.request.text ? { text: String(o.request.text).trim(), insist: !!o.request.insist } : null;
+  return { entry: null, upd, plan, request, issues: plan ? planIssues(plan) : [] };
 }
 // Применяет разобранный ответ. inbox — sha файла coach-answer.json, если ответ пришёл из GitHub.
 // Возвращает текст для уведомления и вкладку, на которую перейти.
@@ -2750,7 +2786,6 @@ function rollbackInbox(prev) {
   const sha = prev.sha;
   const plan = state.plans.find(p => p.inbox === sha);
   if (plan && state.history.some(h => h.planId === plan.id)) return false;
-  state.history = state.history.filter(h => h.inbox !== sha);
   state.plans = state.plans.filter(p => p.inbox !== sha);
   state.requests = (state.requests || []).filter(r => r.inbox !== sha);
   state.profileLog = (state.profileLog || []).filter(x => x.inbox !== sha);
@@ -2771,7 +2806,13 @@ function applyInbox(file) {
     const prev = state.coachInbox;
     let note = '';
     if (o.correction && prev && prev.sha) note = rollbackInbox(prev) ? ' (исправление заменило прошлый ответ)' : '. Прошлый ответ уже не заменить — проверьте «Историю» на дубли';
-    const r = applyCoachAnswer(parseCoachAnswer(o), file.sha);
+    const completed = o.completed_workout || o.completedWorkout;
+    const date = completed?.date;
+    if (completed && !state.history.some(row => row.date === date))
+      throw new Error('В истории GitHub пока нет записи за ' + (date || 'указанную дату'));
+    const parsed = parseCoachAnswer(o);
+    const r = applyCoachAnswer(parsed, file.sha);
+    if (completed && !parsed.plan) return { msg: 'Тренировка загружена из истории GitHub', tab: 'history' };
     return { ...r, msg: `Тренер прислал ответ через GitHub: ${r.msg[0].toLowerCase()}${r.msg.slice(1)}${note}` };
   } catch (e) {
     state = JSON.parse(before); safeSet(STORE_KEY, before);
@@ -2847,10 +2888,10 @@ function viewSettings() {
   </div>
   <div class="card">
     <h3>Автобэкап в GitHub</h3>
-    <p class="small" style="margin-top:0">После каждого сохранения (тренировка, ответ тренера, правка, откат) данные сами коммитятся в папку <code>${esc(gh.path)}</code> вашего репозитория. Каждая версия остаётся в истории git.</p>
+    <p class="small" style="margin-top:0">Приложение сохраняет планы, профиль и материалы тренера в папку <code>${esc(gh.path)}</code> вашего репозитория. Каждая версия остаётся в истории git.</p>
     <p class="small">${ghStatusHtml()}</p>
     ${ghOn() ? `<p class="small muted">Репозиторий: <a href="https://github.com/${esc(gh.repo)}/commits/HEAD/${esc(gh.path)}" target="_blank" rel="noopener">${esc(gh.repo)}</a></p>
-    <p class="small">При открытии приложение забирает из репозитория изменения с другого устройства и ответ тренера из <code>${GH_INBOX_PATH}</code>, а рядом кладёт задание тренера для отдельного проекта Claude: <code>${GH_PROMPT_PATH}</code> и файлы стадий в папке <code>coach/</code>.${state.coachInbox ? ` Последний ответ тренера из GitHub загружен ${fmtStamp(state.coachInbox.at)}.` : ''}${gh.inboxFailed ? ` <span style="color:var(--bad)">⚠ Последний <code>${GH_INBOX_PATH}</code> не загружен: в нём ошибка. Попросите тренера записать его заново.</span>` : ''}</p>
+    <p class="small">При открытии приложение читает историю и загружает ответ тренера из <code>${GH_INBOX_PATH}</code>, а рядом кладёт задание тренера для отдельного проекта Claude: <code>${GH_PROMPT_PATH}</code> и файлы стадий в папке <code>coach/</code>.${state.coachInbox ? ` Последний ответ тренера из GitHub загружен ${fmtStamp(state.coachInbox.at)}.` : ''}${gh.inboxFailed ? ` <span style="color:var(--bad)">⚠ Последний <code>${GH_INBOX_PATH}</code> не загружен: в нём ошибка. Попросите тренера записать его заново.</span>` : ''}</p>
     <div class="row">
       <button class="btn primary" data-act="gh-push">Отправить сейчас</button>
       <button class="btn" data-act="gh-sync">Проверить GitHub</button>
@@ -3315,11 +3356,13 @@ document.addEventListener('click', async (e) => {
     case 'reset-draft':
       draft = null; saveDraft(); setTab('history'); break;
     case 'edit-entry': {
+      if (ghOn()) break;
       const h = state.history.find(x => x.id === b.dataset.id); if (!h) break;
       draft = JSON.parse(JSON.stringify({ exercises: [], wellbeing: null, effort: null, duration: '', sleep: '', bodyweight: '', notes: '', extras: '', wishes: '', insist: false, reason: '', ...h }));
       saveDraft(); setTab('log'); break;
     }
     case 'del-entry':
+      if (ghOn()) break;
       if (confirm('Удалить запись?')) { state.history = state.history.filter(x => x.id !== b.dataset.id); save(); render(); }
       break;
     case 'undo-import': undoImport(); break;
@@ -3327,7 +3370,13 @@ document.addEventListener('click', async (e) => {
       if (b.dataset.kind === 'entry') {
         const [id, i] = b.dataset.id.split(':');
         const h = state.history.find(x => x.id === id);
-        if (h && Array.isArray(h.wishList) && h.wishList[+i]) { h.wishList[+i].insist = false; h.insist = h.wishList.some(w => w.insist); }
+        if (h && ghOn()) {
+          const wish = wishItems(h)[+i];
+          if (wish) {
+            state.canceledHistoryWishes ||= {};
+            state.canceledHistoryWishes[h.date] = [...(state.canceledHistoryWishes[h.date] || []), wish.text];
+          }
+        } else if (h && Array.isArray(h.wishList) && h.wishList[+i]) { h.wishList[+i].insist = false; h.insist = h.wishList.some(w => w.insist); }
         else if (h) h.insist = false;
       }
       else { const r = (state.requests || [])[+b.dataset.id]; if (r) r.insist = false; }
@@ -3367,9 +3416,11 @@ document.addEventListener('click', async (e) => {
       }
       break;
     case 'load-seed':
+      if (ghOn()) { toast('Для сброса локальных данных сначала отключите GitHub'); break; }
       if (state.history.length && !confirm('Стартовые данные заменят текущие. Продолжить? (Сначала можно скачать бэкап.)')) break;
       state = { ...buildSeed(), profileEdits: state.profileEdits || {}, profileLog: state.profileLog || [] }; save(); safeDel(UNDO_KEY); draft = null; saveDraft(); toast('Стартовые данные загружены'); setTab('today'); break;
     case 'wipe':
+      if (ghOn()) { toast('Для сброса локальных данных сначала отключите GitHub'); break; }
       if (confirm('Удалить все тренировки, планы и профиль? Это нельзя отменить.')) { state = emptyState(); save(); safeDel(UNDO_KEY); draft = null; saveDraft(); setTab('today'); }
       break;
   }
