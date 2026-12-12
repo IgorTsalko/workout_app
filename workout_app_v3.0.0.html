@@ -394,6 +394,34 @@ function dateHistory(history) {
   });
 }
 
+function validatePlanDate(date) {
+  const day = new Date(date + 'T00:00:00Z');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== date)
+    throw new Error('Некорректная дата плана: ' + date);
+}
+
+// Старые ID остаются читаемыми в файлах истории, созданных до перехода.
+function datePlanIds(data) {
+  const aliases = new Map(Object.entries(data.planIdAliases || {}));
+  const dates = new Set();
+  const plans = data.plans.map(plan => {
+    const date = plan.date;
+    validatePlanDate(date);
+    if (dates.has(date)) throw new Error('На ' + date + ' уже есть план');
+    dates.add(date);
+    if (plan.id === date) return plan;
+    aliases.set(plan.id, date);
+    return { ...plan, id: date };
+  });
+  const history = data.history.map(row => {
+    const planId = aliases.get(row.planId);
+    return planId && planId !== row.planId ? { ...row, planId } : row;
+  });
+  const converted = { ...data, plans, history };
+  if (aliases.size) converted.planIdAliases = Object.fromEntries(aliases);
+  return converted;
+}
+
 function loadState() {
   const raw = safeGet(STORE_KEY);
   if (!raw) return null;
@@ -416,13 +444,18 @@ let draft = null;
 try { draft = JSON.parse(safeGet(DRAFT_KEY) || 'null'); } catch (e) { draft = null; }
 function saveDraft() { draft ? safeSet(DRAFT_KEY, JSON.stringify(draft)) : safeDel(DRAFT_KEY); }
 
-function migrateHistoryIds() {
-  const edited = draft?.id && state.history.find(row => row.id === draft.id);
+function migrateRecordIds() {
+  const edited = draft?.id && state.history.findIndex(row => row.id === draft.id);
   try {
-    const history = dateHistory(state.history);
-    if (history.every((row, i) => row === state.history[i])) return;
-    state.history = history;
-    if (edited) { draft.id = edited.date; saveDraft(); }
+    const next = datePlanIds(state);
+    next.history = dateHistory(next.history);
+    if (JSON.stringify(next) === JSON.stringify(state)) return;
+    state = next;
+    if (Number.isInteger(edited) && edited >= 0) {
+      draft.id = state.history[edited].id;
+      draft.planId = state.history[edited].planId;
+      saveDraft();
+    }
     safeSet(STORE_KEY, JSON.stringify(state));
   } catch (e) { toast(e.message); }
 }
@@ -445,12 +478,15 @@ function undoImport() {
     : 'Запись о тренировке, новый план и правки «Обо мне» из ответа удалятся.';
   if (!confirm('Вернуть данные к состоянию до последней загрузки ответа тренера? ' + scope)) return;
   const inbox = state.coachInbox; // ответ из GitHub после отката не загружаем повторно
-  try { state = { ...emptyState(), ...JSON.parse(u.state) }; } catch (e) { toast('Не удалось откатить: снимок повреждён'); return; }
+  try {
+    const restored = datePlanIds({ ...emptyState(), ...JSON.parse(u.state) });
+    state = restored;
+  } catch (e) { toast('Не удалось откатить: ' + e.message); return; }
   if (history) {
     state.history = history;
     const savedPlanIds = new Set(state.plans.map(plan => plan.id));
     state.plans.unshift(...plansBeforeUndo.filter(plan => !savedPlanIds.has(plan.id) && history.some(row => row.planId === plan.id)));
-  } else migrateHistoryIds();
+  } else migrateRecordIds();
   if (inbox) state.coachInbox = inbox;
   save();
   safeDel(UNDO_KEY);
@@ -512,7 +548,7 @@ function backupIds(ids, group) {
   return ids;
 }
 function splitBackup(data) {
-  const { history, plans, ...snapshot } = data;
+  const { history, plans, ...snapshot } = datePlanIds(data);
   const files = {};
   for (const row of plans) files['plans/' + row.id + '.json'] = row;
   const parts = [];
@@ -598,7 +634,7 @@ async function ghReadRemote(view) {
     .map(entry => entry.path.slice(gh.path.length + 1))
     .filter(path => /^history\/\d{4}-\d{2}-\d{2}\.json$/.test(path))
     .sort();
-  const data = view.split ? await joinBackup(p => read(gh.path + '/' + p), view.dated ? historyPaths : undefined)
+  let data = view.split ? await joinBackup(p => read(gh.path + '/' + p), view.dated ? historyPaths : undefined)
     : await read(gh.legacyPath);
   if (!Array.isArray(data?.history) || !Array.isArray(data?.plans)) throw new Error('Некорректный бэкап');
   if (!view.dated && historyPaths.length) {
@@ -612,6 +648,7 @@ async function ghReadRemote(view) {
     for (const row of dated) rows.set(row.date, row);
     data.history = [...rows.values()];
   }
+  data = datePlanIds(data);
   data.history = data.history.map(row => {
     if (!row.completed_workout) return row;
     const plan = data.plans.find(item => item.id === row.planId);
@@ -829,7 +866,6 @@ async function ghSync(startup = false) {
    ===================================================================== */
 const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const pad = (n) => String(n).padStart(2, '0');
 const isoDate = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const todayIso = () => isoDate(new Date());
@@ -2216,7 +2252,7 @@ function buildCoachFiles(count) {
       `| \`${COACH_DOSSIER_PATH}\` | в начале чата | досье — твой вывод по всей истории; пишешь его ты (правила — в файле стадии 3) |`,
       `| \`${stagePath(1)}\` … \`${stagePath(6)}\` | каждый перед своей стадией | правила одной стадии и форма её вывода |`,
       `| \`${COACH_FINAL_PATH}\` | по моей команде «финал» | формат финального JSON и что записать в репозиторий |`,
-      `| \`${gh.path}/history/\` | при пересборке досье или если нужна старая запись | записи по дате в файлах ГГГГ-ММ-ДД.json; подходы по номерам в completed_workout сверяй с plans/<id>.json по planId |`,
+      `| \`${gh.path}/history/\` | при пересборке досье или если нужна старая запись | записи по дате в файлах ГГГГ-ММ-ДД.json; подходы по номерам в completed_workout сверяй с plans/ГГГГ-ММ-ДД.json по дате из planId |`,
       `В финале ты записываешь \`${GH_INBOX_PATH}\`, \`${COACH_DOSSIER_PATH}\` и, если описана тренировка, один файл по её дате в \`${gh.path}/history/\`. Остальные файлы пишет приложение.`
     ].join('\n'),
     [
@@ -2475,7 +2511,7 @@ function buildCoachFiles(count) {
       `# Финал`,
       `Только когда я явно скажу «финал», «давай JSON», «формируй JSON» или так же однозначно попрошу итог для приложения, — ещё раз пройди самопроверку из \`${stagePath(6)}\` целиком, затем выдай одну строку текста и один блок \`\`\`json по формату ниже, ровно с тем планом, о котором мы договорились. Если какой-то вопрос так и остался открытым, реши его сам и напиши об этом в warnings.`,
       `Финал через репозиторий: запиши файлы в основную ветку${repoName} одним коммитом. Если файлы можно записать только по отдельности, запиши тренировку первой, досье вторым, ответ последним.`,
-      `1. Если в ответе есть completed_workout, запиши один файл \`${gh.path}/history/ГГГГ-ММ-ДД.json\`. JSON файла содержит id и date, оба равны completed_workout.date, createdAt (время записи в ISO 8601), planId (ID плана, по которому выполнена тренировка, из coach/data.md, или null для тренировки без плана) и completed_workout (тот же объект, что в ответе). Без плана укажи явно названия упражнений и подходы. Для исправления существующей тренировки сохрани исходные planId и createdAt. Без явного исправления уже существующий файл не заменяй. Если completed_workout отсутствует, историю не меняй.`,
+      `1. Если в ответе есть completed_workout, запиши один файл \`${gh.path}/history/ГГГГ-ММ-ДД.json\`. JSON файла содержит id и date, оба равны completed_workout.date, createdAt (время записи в ISO 8601), planId (дата плана, по которому выполнена тренировка, из coach/data.md, или null для тренировки без плана) и completed_workout (тот же объект, что в ответе). Без плана укажи явно названия упражнений и подходы. Для исправления существующей тренировки сохрани исходные planId и createdAt. Без явного исправления уже существующий файл не заменяй. Если completed_workout отсутствует, историю не меняй.`,
       `2. \`${COACH_DOSSIER_PATH}\` — досье целиком, по формату и правилам из \`${stagePath(3)}\`: с правками стадии 3, со стратегией по итогу стадии 4, с уточнениями о прошедшей тренировке из обсуждения и с разделом «Прогноз на выданный план», переписанным под согласованный план.`,
       `3. \`${GH_INBOX_PATH}\` в корне — финальный JSON целиком. Приложение загрузит тренировку из истории и покажет новый план. Для исправления последнего ответа добавь "correction": true в ответ. Меняй файл тренировки только при правке самой тренировки.`,
       `Остальные файлы репозитория обновляет приложение.`
@@ -2526,10 +2562,12 @@ function normalizePlan(o) {
   const nw = o.next_workout || o.nextWorkout || o.workout || (o.exercises ? o : null);
   if (!nw || !Array.isArray(nw.exercises) || !nw.exercises.length) throw new Error('В JSON нет next_workout.exercises');
   const weightOrNull = (v) => (v === null || v === undefined || v === '') ? null : num(v);
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(nw.date || '') ? nw.date : todayIso();
+  validatePlanDate(date);
   return {
-    id: uid(),
+    id: date,
     createdAt: new Date().toISOString(),
-    date: /^\d{4}-\d{2}-\d{2}$/.test(nw.date || '') ? nw.date : todayIso(),
+    date,
     title: String(nw.title || 'Тренировка'),
     focus: nw.focus ? String(nw.focus) : '',
     duration_min: num(nw.duration_min),
@@ -2786,6 +2824,8 @@ function parseCoachAnswer(o) {
 function applyCoachAnswer({ entry, upd, plan, request, issues }, inbox = '') {
   if (entry && state.history.some(row => row.date === entry.date))
     throw new Error('На ' + entry.date + ' уже есть запись. Для замены последнего ответа используйте исправление.');
+  if (plan && state.plans.some(existing => existing.date === plan.date))
+    throw new Error('На ' + plan.date + ' уже есть план');
   if (issues.length) plan.warnings = [...plan.warnings, ...issues.map(x => `Проверка приложения: ${x}`)];
   const undo = { at: new Date().toISOString(), state: JSON.stringify(state),
     what: [entry && 'тренировка', plan && 'план', upd && 'данные «Обо мне»'].filter(Boolean).join(', ') + (inbox ? ' (из GitHub)' : '') };
@@ -2844,7 +2884,7 @@ function applyInbox(file) {
   try {
     const prev = state.coachInbox;
     let note = '';
-    if (o.correction && prev && prev.sha) note = rollbackInbox(prev) ? ' (исправление заменило прошлый ответ)' : '. Прошлый ответ уже не заменить — проверьте «Историю» на дубли';
+    if (o.correction && prev && prev.sha) note = rollbackInbox(prev) ? ' (исправление заменило прошлый ответ)' : '. Прошлый план сохранён, поскольку по нему уже есть тренировка';
     const completed = o.completed_workout || o.completedWorkout;
     const date = completed?.date;
     if (completed && !state.history.some(row => row.date === date))
@@ -3005,7 +3045,7 @@ function buildSeed() {
     }
   ];
   const plan = {
-    id: uid(), createdAt: SEED_PLAN_CREATED, seedRev: SEED_REV, date: '2026-10-06',
+    id: '2026-10-06', createdAt: SEED_PLAN_CREATED, seedRev: SEED_REV, date: '2026-10-06',
     title: 'Вторник — грудь + ноги', focus: 'Грудь, квадрицепс, дельты, трапеция, трицепс',
     duration_min: 70, rest_between_exercises_sec: 180,
     summary: 'Стартовая точка: около 6 месяцев по схеме «вт — грудь, пт — спина», сила и вес тела стоят на месте. Причины видны в самой программе. Каждая крупная мышца получает нагрузку раз в неделю. Ног нет совсем, а это самая крупная мышечная группа. Почти все подходы на 90–100% без схемы прогрессии. Пятница (≈26 подходов) не укладывается в 70 минут.',
@@ -3486,7 +3526,7 @@ document.addEventListener('change', (e) => {
 
 let resizeT; window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(() => { if (ui.tab === 'progress') mountChart(); }, 150); });
 // При первом запуске подставляем стартовые данные (текущая программа + первый план).
-if (!state) { state = buildSeed(); save(); } else { migrateHistoryIds(); migrateSeedPlan(); }
+if (!state) { state = buildSeed(); save(); } else { migrateRecordIds(); migrateSeedPlan(); }
 render();
 // Забираем изменения из GitHub (другое устройство, ответ тренера) и досылаем то, что не ушло (не было сети, закрыли вкладку).
 $('#syncDialog').addEventListener('cancel', (e) => e.preventDefault());
