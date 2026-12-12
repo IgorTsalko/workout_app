@@ -300,7 +300,6 @@ table.data th { color: var(--muted); font-weight: 500; }
 </header>
 <main id="app"></main>
 <div class="toast" id="toast"></div>
-<input type="file" id="fileInput" accept=".json,application/json" hidden>
 
 <script>
 'use strict';
@@ -365,6 +364,16 @@ function safeSet(key, val) {
 }
 function safeDel(key) { try { localStorage.removeItem(key); } catch (e) {} }
 
+function dateHistory(history) {
+  const dates = new Set();
+  return history.map(row => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(row.date) || dates.has(row.date))
+      throw new Error('В истории нужна одна запись на дату: ' + row.date);
+    dates.add(row.date);
+    return row.id === row.date ? row : { ...row, id: row.date };
+  });
+}
+
 function loadState() {
   const raw = safeGet(STORE_KEY);
   if (!raw) return null;
@@ -386,6 +395,17 @@ let draft = null;
 try { draft = JSON.parse(safeGet(DRAFT_KEY) || 'null'); } catch (e) { draft = null; }
 function saveDraft() { draft ? safeSet(DRAFT_KEY, JSON.stringify(draft)) : safeDel(DRAFT_KEY); }
 
+function migrateHistoryIds() {
+  const edited = draft?.id && state.history.find(row => row.id === draft.id);
+  try {
+    const history = dateHistory(state.history);
+    if (history.every((row, i) => row === state.history[i])) return;
+    state.history = history;
+    if (edited) { draft.id = edited.date; saveDraft(); }
+    safeSet(STORE_KEY, JSON.stringify(state));
+  } catch (e) { toast(e.message); }
+}
+
 // Откат последней загрузки: перед импортом сохраняем данные целиком, кнопка возвращает их.
 function getUndo() { try { return JSON.parse(safeGet(UNDO_KEY) || 'null'); } catch (e) { return null; } }
 function undoHtml() {
@@ -401,6 +421,7 @@ function undoImport() {
   if (!confirm('Вернуть данные к состоянию до последней загрузки ответа тренера? Запись о тренировке, новый план и правки «Обо мне» из этого ответа удалятся. Изменения, сделанные после загрузки, тоже пропадут.')) return;
   const inbox = state.coachInbox; // ответ из GitHub после отката не загружаем повторно
   try { state = { ...emptyState(), ...JSON.parse(u.state) }; } catch (e) { toast('Не удалось откатить: снимок повреждён'); return; }
+  migrateHistoryIds();
   if (inbox) state.coachInbox = inbox;
   save();
   safeDel(UNDO_KEY);
@@ -461,31 +482,32 @@ function backupIds(ids, group) {
   return ids;
 }
 function splitBackup(data) {
-  const snapshot = { ...data }, files = {};
-  const manifest = { format: 1, parts: [] };
-  for (const group of ['history', 'plans']) {
-    manifest[group] = backupIds(data[group].map(row => row?.id), group);
-    for (const row of data[group]) files[group + '/' + row.id + '.json'] = row;
-    delete snapshot[group];
-  }
+  const { history, plans, ...snapshot } = data;
+  const files = {};
+  for (const row of dateHistory(history)) files['history/' + row.date + '.json'] = row;
+  for (const row of plans) files['plans/' + row.id + '.json'] = row;
+  const parts = [];
   for (const [key, path] of Object.entries(BACKUP_PARTS)) {
     if (Object.hasOwn(snapshot, key)) {
-      manifest.parts.push(key);
+      parts.push(key);
       files[path] = snapshot[key];
       delete snapshot[key];
     }
   }
-  files['manifest.json'] = { ...manifest, snapshot };
+  files['state.json'] = { format: 2, plans: backupIds(plans.map(row => row.id), 'plans'), parts, snapshot };
   return files;
 }
-async function joinBackup(read) {
-  const manifest = await read('manifest.json');
-  if (manifest?.format !== 1 || !Array.isArray(manifest.parts) || !manifest.snapshot ||
-      manifest.parts.some(k => !Object.hasOwn(BACKUP_PARTS, k))) throw new Error('Некорректный manifest.json');
+async function joinBackup(read, historyPaths) {
+  const current = historyPaths !== undefined;
+  const manifest = await read(current ? 'state.json' : 'manifest.json');
+  if (manifest?.format !== (current ? 2 : 1) || !Array.isArray(manifest.parts) || !manifest.snapshot ||
+      manifest.parts.some(k => !Object.hasOwn(BACKUP_PARTS, k))) throw new Error('Некорректное описание состояния GitHub');
   const data = { ...manifest.snapshot };
   for (const group of ['history', 'plans']) {
     data[group] = [];
-    const ids = backupIds(manifest[group], group);
+    const ids = current && group === 'history'
+      ? historyPaths.map(path => path.slice('history/'.length, -'.json'.length))
+      : backupIds(manifest[group], group);
     for (let i = 0; i < ids.length; i += 5) {
       const rows = await Promise.all(ids.slice(i, i + 5).map(async id => {
         const path = group + '/' + id + '.json', row = await read(path);
@@ -523,9 +545,10 @@ async function ghView() {
   if (tree.truncated) throw new Error('GitHub вернул неполное дерево репозитория');
   const entries = new Map(tree.tree.map(e => [e.path, e]));
   const dir = entries.get(gh.path), legacy = entries.get(gh.legacyPath);
-  if (dir && (dir.type !== 'tree' || !entries.has(gh.path + '/manifest.json')))
-    throw new Error('Отсутствует ' + gh.path + '/manifest.json или путь занят');
-  return { branch, branchUrl, head, base, entries, split: !!dir, sha: dir?.sha || legacy?.sha || '' };
+  const dated = entries.get(gh.path + '/state.json')?.type === 'blob';
+  if (dir && (dir.type !== 'tree' || (!dated && !entries.has(gh.path + '/manifest.json'))))
+    throw new Error('Не найдено состояние в ' + gh.path + ' или путь занят');
+  return { branch, branchUrl, head, base, entries, split: !!dir, dated, sha: dir?.sha || legacy?.sha || '' };
 }
 async function ghBlob(view, path) {
   const entry = view.entries.get(path);
@@ -540,8 +563,14 @@ async function ghReadRemote(view) {
     const raw = await ghBlob(view, path);
     try { return JSON.parse(raw); } catch { throw new Error('Повреждён JSON: ' + path); }
   }
-  const data = view.split ? await joinBackup(p => read(gh.path + '/' + p)) : await read(gh.legacyPath);
+  const historyPaths = view.dated ? [...view.entries.values()]
+    .filter(entry => entry.type === 'blob' && entry.path.startsWith(gh.path + '/'))
+    .map(entry => entry.path.slice(gh.path.length + 1))
+    .filter(path => /^history\/\d{4}-\d{2}-\d{2}\.json$/.test(path))
+    .sort() : undefined;
+  const data = view.split ? await joinBackup(p => read(gh.path + '/' + p), historyPaths) : await read(gh.legacyPath);
   if (!Array.isArray(data?.history) || !Array.isArray(data?.plans)) throw new Error('Некорректный бэкап');
+  data.history = dateHistory(data.history).sort((a, b) => a.date.localeCompare(b.date));
   return data;
 }
 async function blobSha(content) {
@@ -570,15 +599,27 @@ async function ghWrite(view, parts, coach) {
     if (view.entries.get(path)?.sha !== await blobSha(content))
       tree.push({ path, mode: '100644', type: 'blob', content });
   }
-  if (view.split && tree.some(entry => entry.path === gh.path + '/manifest.json')) {
-    const old = JSON.parse(await ghBlob(view, gh.path + '/manifest.json'));
-    const previous = ['history', 'plans'].flatMap(group => backupIds(old[group], group).map(id => group + '/' + id + '.json'));
+  if (view.split) {
+    const prefix = gh.path + '/';
+    const indexPath = view.dated ? 'state.json' : 'manifest.json';
+    const old = JSON.parse(await ghBlob(view, prefix + indexPath));
+    const previous = backupIds(old.plans, 'plans').map(id => 'plans/' + id + '.json');
+    if (view.dated) {
+      for (const [path, entry] of view.entries) {
+        if (entry.type === 'blob' && path.startsWith(prefix) &&
+            /^history\/\d{4}-\d{2}-\d{2}\.json$/.test(path.slice(prefix.length)))
+          previous.push(path.slice(prefix.length));
+      }
+    } else {
+      previous.push('manifest.json', ...backupIds(old.history, 'history').map(id => 'history/' + id + '.json'));
+    }
     for (const key of old.parts) previous.push(BACKUP_PARTS[key]);
     for (const path of previous) {
-      const full = gh.path + '/' + path;
-      if (!desired.has(full) && view.entries.has(full)) tree.push({ path: full, sha: null, type: 'blob', mode: '100644' });
+      const full = prefix + path;
+      if (!desired.has(full) && view.entries.has(full))
+        tree.push({ path: full, sha: null, type: 'blob', mode: '100644' });
     }
-  } else if (!view.split && view.sha) tree.push({ path: gh.legacyPath, sha: null, type: 'blob', mode: '100644' });
+  } else if (view.sha) tree.push({ path: gh.legacyPath, sha: null, type: 'blob', mode: '100644' });
   if (!tree.length) return view.sha;
   const root = await gitJson('/git/trees', 'POST', { base_tree: view.base, tree });
   const result = await gitJson('/git/trees/' + root.sha + '?recursive=1');
@@ -667,20 +708,7 @@ function ghApplyRemote(remote) {
   safeSet(STORE_KEY, JSON.stringify(state)); safeDel(UNDO_KEY);
   Object.assign(gh, { dirty: false, lastOk: new Date().toISOString(), lastError: '' }); saveGh();
   toast(`Восстановлено из GitHub: ${state.history.length} записей`); render();
-  return ghPush(); // промпт тренера под восстановленные данные
-}
-async function ghRestore() {
-  if (ghBusy) { toast('Дождитесь окончания синхронизации'); return; }
-  ghBusy = true;
-  try {
-    const view = await ghView();
-    const remote = await ghReadRemote(view);
-    if (!remote || !Array.isArray(remote.history) || !Array.isArray(remote.plans)) { toast('В репозитории нет бэкапа этого приложения'); return; }
-    if (!confirm(`Восстановить из GitHub ${remote.history.length} записей и ${remote.plans.length} планов? Текущие данные будут заменены.`)) return;
-    gh.sha = view.sha;
-    ghBusy = false;
-    await ghApplyRemote(remote);
-  } catch (e) { toast(e.message === 'Failed to fetch' ? 'Нет связи с GitHub' : e.message); } finally { ghBusy = false; }
+  return ghSync(); // сначала получить ответ тренера, затем обновить архив и задание
 }
 // При открытии и возврате на вкладку: забираем данные, если их поменяли с другого устройства, и новый ответ тренера
 // из coach-answer.json; затем досылаем своё (несохранённый бэкап, обновлённый промпт тренера).
@@ -1251,8 +1279,7 @@ function viewLog() { return draft && draft.id ? viewEditLog() : viewClaude(); }
 
 function viewEditLog() {
   const d = draft;
-  const editing = !!d.id;
-  let html = `<h2>${editing ? 'Редактирование записи' : 'Записать тренировку'}</h2>
+  let html = `<h2>Редактирование записи</h2>
   <div class="card">
     <div class="grid2">
       <label class="f">Дата<input type="date" data-f="date" value="${esc(d.date)}"></label>
@@ -1326,8 +1353,8 @@ function viewEditLog() {
     </div>`;
   }
   html += `<div class="row">
-    <button class="btn primary" data-act="save-log">${editing ? 'Сохранить изменения' : 'Сохранить тренировку'}</button>
-    <button class="btn" data-act="reset-draft">${editing ? 'Отменить' : 'Сбросить черновик'}</button>
+    <button class="btn primary" data-act="save-log">Сохранить изменения</button>
+    <button class="btn" data-act="reset-draft">Отменить</button>
     <span class="small muted">Черновик сохраняется автоматически</span>
   </div>`;
   return html;
@@ -1339,8 +1366,12 @@ function scaleHtml(field, values, val, suffix = '') {
 function saveLog() {
   const d = draft;
   if (!d.date) return toast('Укажите дату');
+  const idx = state.history.findIndex(h => h.id === d.id);
+  if (idx < 0) return toast('Запись для правки не найдена');
+  if (state.history.some((h, i) => i !== idx && h.date === d.date))
+    return toast('На эту дату уже есть запись');
   const entry = {
-    id: d.id || uid(),
+    id: d.date,
     createdAt: d.createdAt || new Date().toISOString(),
     date: d.date, status: d.status, planId: d.planId, title: d.title,
     wellbeing: d.wellbeing, notes: (d.notes || '').trim(),
@@ -1366,8 +1397,7 @@ function saveLog() {
   } else {
     entry.reason = (d.reason || '').trim();
   }
-  const idx = state.history.findIndex(h => h.id === entry.id);
-  if (idx >= 0) state.history[idx] = entry; else state.history.push(entry);
+  state.history[idx] = entry;
   save();
   draft = null; saveDraft();
   toast('Запись сохранена');
@@ -2110,7 +2140,7 @@ function buildCoachFiles(count) {
       `| \`${COACH_DOSSIER_PATH}\` | в начале чата | досье — твой вывод по всей истории; пишешь его ты (правила — в файле стадии 3) |`,
       `| \`${stagePath(1)}\` … \`${stagePath(6)}\` | каждый перед своей стадией | правила одной стадии и форма её вывода |`,
       `| \`${COACH_FINAL_PATH}\` | по моей команде «финал» | формат финального JSON и что записать в репозиторий |`,
-      `| \`${gh.path}/manifest.json\` | только при пересборке досье или если нужно что-то старое | порядок ID; записи в history/<id>.json, планы в plans/<id>.json рядом с манифестом, только читать |`,
+      `| \`${gh.path}/history/\` | при пересборке досье или если нужна старая запись | записи по дате в файлах ГГГГ-ММ-ДД.json; связанные планы в plans/<id>.json, только читать |`,
       `Писать ты можешь только в \`${GH_INBOX_PATH}\` и \`${COACH_DOSSIER_PATH}\`, и только в финале. Остальные файлы пишет приложение.`
     ].join('\n'),
     [
@@ -2266,13 +2296,13 @@ function buildCoachFiles(count) {
     [
       `## Сверка с приложением`,
       `До правки сравни «Учтено по» в шапке со списком «Все записи в приложении» из «Сводки». В норме дата в шапке равна дате последней записи: тренировки из этого чата в приложении ещё нет.`,
-      `- В приложении есть записи позже «Учтено по» (я внёс или поправил тренировку вручную) — сначала дополни досье по ним из «Последних записей», а если их там нет, прочитай записи history/<id>.json по списку из \`${gh.path}/manifest.json\`.`,
+      `- В приложении есть записи позже «Учтено по» (например, после правки тренировки) — сначала дополни досье по ним из «Последних записей», а если их там нет, открой нужные файлы по датам в \`${gh.path}/history/\`.`,
       `- «Учтено по» позже последней записи в приложении (я откатил загрузку ответа) — убери из досье то, что внесла откатанная тренировка, и скажи мне об этом.`,
       `- Нашёл расхождение — одной строкой напиши в выводе стадии, что поправил.`
     ].join('\n'),
     [
       `## Пересборка`,
-      `Если файла досье нет или я прошу «пересобери досье» — собери его с нуля по формату выше: прочитай \`${gh.path}/manifest.json\` и перечисленные в нём файлы history/<id>.json и plans/<id>.json, цифры по упражнениям возьми из «Прогресса по упражнениям», а путь каждого упражнения — из записей. «Прогноз на выданный план» при пересборке составь по последнему выданному плану, «Стратегию» — по цели из «Обо мне» и твоим постоянным рекомендациям. Полное досье покажи по запросу.`
+      `Если файла досье нет или я прошу «пересобери досье» — собери его с нуля по формату выше: прочитай \`${gh.path}/history/\` в порядке дат и связанные планы из plans/ по полю planId, цифры по упражнениям возьми из «Прогресса по упражнениям», а путь каждого упражнения — из записей. «Прогноз на выданный план» при пересборке составь по последнему выданному плану, «Стратегию» — по цели из «Обо мне» и твоим постоянным рекомендациям. Полное досье покажи по запросу.`
     ].join('\n'),
     [
       `## Рабочий вывод стадии 3 (подробности по запросу)`,
@@ -2517,9 +2547,9 @@ function normalizeLog(c, plan) {
     .map(w => typeof w === 'string' ? { text: w.trim(), insist: false } : { text: String((w && (w.text ?? w.wish)) || '').trim(), insist: !!(w && w.insist) })
     .filter(w => w.text);
   const wishes = wishList.map(w => w.text).join('; ');
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(c.date || '') ? c.date : todayIso();
   return {
-    id: uid(), createdAt: new Date().toISOString(),
-    date: /^\d{4}-\d{2}-\d{2}$/.test(c.date || '') ? c.date : todayIso(),
+    id: date, createdAt: new Date().toISOString(), date,
     status, planId: plan ? plan.id : null, title: String(c.title || (plan && plan.title) || 'Тренировка'),
     wellbeing: wellbeing >= 1 && wellbeing <= 5 ? Math.round(wellbeing) : null,
     notes: c.notes ? String(c.notes).trim() : '', bodyweight: num(c.bodyweight), extras: c.extras ? String(c.extras).trim() : '',
@@ -2679,6 +2709,8 @@ function parseCoachAnswer(o) {
 // Применяет разобранный ответ. inbox — sha файла coach-answer.json, если ответ пришёл из GitHub.
 // Возвращает текст для уведомления и вкладку, на которую перейти.
 function applyCoachAnswer({ entry, upd, plan, request, issues }, inbox = '') {
+  if (entry && state.history.some(row => row.date === entry.date))
+    throw new Error('На ' + entry.date + ' уже есть запись. Для замены последнего ответа используйте исправление.');
   if (issues.length) plan.warnings = [...plan.warnings, ...issues.map(x => `Проверка приложения: ${x}`)];
   const undo = { at: new Date().toISOString(), state: JSON.stringify(state),
     what: [entry && 'тренировка', plan && 'план', upd && 'данные «Обо мне»'].filter(Boolean).join(', ') + (inbox ? ' (из GitHub)' : '') };
@@ -2810,7 +2842,6 @@ function viewSettings() {
     <p class="small" style="margin-top:0">Всё хранится в <b>localStorage этого браузера</b>. Данные не уходят в интернет, но пропадут при очистке данных сайта или в другом браузере/устройстве. Периодически сохраняйте бэкап в файл.</p>
     <div class="row">
       <button class="btn primary" data-act="export-json">Скачать бэкап (.json)</button>
-      <button class="btn" data-act="import-json">Восстановить из файла</button>
     </div>
     <p class="small muted">Записей: ${state.history.length} · планов: ${state.plans.length}</p>
   </div>
@@ -2823,7 +2854,6 @@ function viewSettings() {
     <div class="row">
       <button class="btn primary" data-act="gh-push">Отправить сейчас</button>
       <button class="btn" data-act="gh-sync">Проверить GitHub</button>
-      <button class="btn" data-act="gh-restore">Восстановить из GitHub</button>
       <button class="btn danger" data-act="gh-off">Отключить</button>
     </div>` : `<details class="small"><summary>Как подключить (один раз)</summary><ol style="padding-left:18px">
       <li>Создайте <b>приватный</b> репозиторий на GitHub, например <code>workout-backup</code>.</li>
@@ -2866,7 +2896,7 @@ function buildSeed() {
   const base = 'Стартовая запись: текущая программа, перенесена вручную.';
   const history = [
     {
-      id: uid(), createdAt: '2026-09-29T19:00:00.000Z', date: '2026-09-29', status: 'done', planId: null,
+      id: '2026-09-29', createdAt: '2026-09-29T19:00:00.000Z', date: '2026-09-29', status: 'done', planId: null,
       title: 'Вторник — грудь', wellbeing: null, effort: 90, duration: null, sleep: null, bodyweight: null,
       notes: base, extras: 'Отдых 2 мин между подходами, 3 мин между упражнениями.',
       exercises: [
@@ -2878,7 +2908,7 @@ function buildSeed() {
       ]
     },
     {
-      id: uid(), createdAt: '2026-10-02T19:00:00.000Z', date: '2026-10-02', status: 'done', planId: null,
+      id: '2026-10-02', createdAt: '2026-10-02T19:00:00.000Z', date: '2026-10-02', status: 'done', planId: null,
       title: 'Пятница — спина', wellbeing: null, effort: 95, duration: null, sleep: null, bodyweight: 76,
       notes: base, extras: 'Отдых 2 мин между подходами, 3 мин между упражнениями. Вес тела не растёт.',
       exercises: [
@@ -3327,10 +3357,8 @@ document.addEventListener('click', async (e) => {
       download(planFileName('png'), blob); toast('Картинка сохранена'); break;
     }
     case 'export-json': download(`workout-backup-${todayIso()}.json`, JSON.stringify(state, null, 2), 'application/json'); break;
-    case 'import-json': $('#fileInput').click(); break;
     case 'gh-connect': b.disabled = true; await ghConnect(); break;
     case 'gh-push': b.disabled = true; toast(await ghPush() ? 'Бэкап отправлен в GitHub' : gh.lastError); break;
-    case 'gh-restore': await ghRestore(); break;
     case 'gh-sync': b.disabled = true; await ghSync(); if (!gh.lastError) toast('Проверил GitHub'); break;
     case 'gh-off':
       if (ghBusy) { toast('Дождитесь окончания синхронизации'); break; }
@@ -3366,22 +3394,9 @@ document.addEventListener('change', (e) => {
   if (ui.tab === 'log' && (el.dataset.k === 'unit' || el.dataset.k === 'warmup')) render();
 });
 
-$('#fileInput').addEventListener('change', async (e) => {
-  const file = e.target.files[0]; e.target.value = '';
-  if (!file) return;
-  try {
-    const data = JSON.parse(await file.text());
-    if (!Array.isArray(data.history) || !Array.isArray(data.plans)) throw new Error();
-    if (!confirm(`Восстановить ${data.history.length} записей и ${data.plans.length} планов? Текущие данные будут заменены.`)) return;
-    delete data.profile;
-    state = { ...emptyState(), ...data };
-    save(); safeDel(UNDO_KEY); toast('Данные восстановлены'); render();
-  } catch (err) { toast('Файл не похож на бэкап этого приложения'); }
-});
-
 let resizeT; window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(() => { if (ui.tab === 'progress') mountChart(); }, 150); });
 // При первом запуске подставляем стартовые данные (текущая программа + первый план).
-if (!state) { state = buildSeed(); save(); } else migrateSeedPlan();
+if (!state) { state = buildSeed(); save(); } else { migrateHistoryIds(); migrateSeedPlan(); }
 render();
 // Забираем изменения из GitHub (другое устройство, ответ тренера) и досылаем то, что не ушло (не было сети, закрыли вкладку).
 ghSync();

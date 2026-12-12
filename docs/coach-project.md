@@ -44,7 +44,7 @@
 - coach/final.md — правила финала и формат финального JSON. Пишет приложение.
 - coach/dossier.md — досье: твой вывод по всей истории. Пишешь его ты, в финале.
 - coach-answer.json — сюда ты записываешь финальный JSON. Приложение подхватит его, когда я открою или обновлю страницу.
-- backup/manifest.json — порядок ID; история и планы лежат в backup/history/<id>.json и backup/plans/<id>.json. Только читать.
+- backup/history/ — записи в файлах ГГГГ-ММ-ДД.json; связанные планы лежат в backup/plans/<id>.json (ID плана указан в planId записи). Только читать.
 
 В начале каждого чата:
 1. Возьми свежую версию main (git pull или прочитай файлы из GitHub) и прочитай целиком coach-prompt.md, coach/data.md и coach/dossier.md. coach-prompt.md — твои инструкции, следуй им во всём.
