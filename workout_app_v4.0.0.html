@@ -2,7 +2,6 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Дневник тренировок</title>
 <style>
 :root {
@@ -68,7 +67,7 @@ header.top {
   position: sticky; top: 0; z-index: 10;
   background: var(--surface); border-bottom: 1px solid var(--border);
 }
-.top-inner { max-width: 920px; margin: 0 auto; padding: 10px 16px 0; }
+.top-inner { width: 920px; margin: 0 auto; padding: 10px 16px 0; }
 .brand { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .brand h1 { font-size: 18px; margin: 0; }
 .brand .sub, .sync-status { color: var(--muted); font-size: 13px; }
@@ -79,7 +78,7 @@ header.top {
   color: var(--text); background: var(--surface); border: 1px solid var(--border);
   border-radius: var(--radius); padding: 18px 22px; max-width: calc(100% - 32px);
 }
-.sync-dialog::backdrop { background: rgba(0,0,0,.5); touch-action: none; }
+.sync-dialog::backdrop { background: rgba(0,0,0,.5); }
 html:has(.sync-dialog[open]) { overflow: hidden; }
 .sync-dialog [role="status"] { display: flex; align-items: center; gap: 12px; }
 .sync-spinner {
@@ -88,13 +87,13 @@ html:has(.sync-dialog[open]) { overflow: hidden; }
 }
 @keyframes sync-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .sync-spinner { animation: none; } }
-nav.tabs { display: flex; gap: 2px; overflow-x: auto; margin-top: 8px; scrollbar-width: none; }
+nav.tabs { display: flex; gap: 2px; margin-top: 8px; }
 nav.tabs button {
   border: 0; background: none; color: var(--text-2); font: inherit;
   padding: 8px 12px; border-bottom: 2px solid transparent; cursor: pointer; white-space: nowrap;
 }
 nav.tabs button.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
-main { max-width: 920px; margin: 0 auto; padding: 16px; }
+main { width: 920px; margin: 0 auto; padding: 16px; }
 h2 { font-size: 20px; margin: 4px 0 12px; }
 h3 { font-size: 16px; margin: 0 0 8px; }
 .card {
@@ -123,7 +122,7 @@ textarea { min-height: 70px; resize: vertical; }
 input:focus, textarea:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 label.f { display: block; font-size: 13px; color: var(--text-2); margin-bottom: 10px; }
 label.f > input, label.f > textarea, label.f > select { margin-top: 4px; }
-.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0 12px; }
+.grid2 { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 0 12px; }
 .badge {
   display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 999px;
   background: var(--surface-2); color: var(--text-2); white-space: nowrap;
@@ -259,7 +258,7 @@ details summary { cursor: pointer; color: var(--text-2); font-size: 13px; }
 .att .c.future { opacity: .4; }
 .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; color: var(--text-2); margin-top: 10px; }
 .legend i { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 4px; font-style: normal; font-weight: 700; font-size: 11px; margin-right: 5px; vertical-align: -3px; }
-.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 12px; }
 .stat { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 14px; }
 .stat .v { font-size: 24px; font-weight: 700; }
 .stat .l { font-size: 12px; color: var(--muted); }
@@ -283,18 +282,13 @@ table.data th { color: var(--muted); font-weight: 500; }
   :root { color-scheme: light; --bg: #fff; --surface: #fff; --surface-2: #f4f4f2; --text: #000; --text-2: #333; --muted: #666; --border: #ccc; }
   header.top, .no-print, .toast { display: none !important; }
   body { background: #fff; font-size: 12.5px; }
-  main { max-width: none; padding: 0; }
+  main { width: auto; padding: 0; }
   .card { border-color: #ccc; padding: 10px 12px; margin-bottom: 8px; }
   .card.soft, .callout { break-inside: avoid; }
   .ex-card { break-inside: avoid; padding: 8px 0; }
   .ex-scheme { font-size: 18px; }
   .callout { background: none !important; }
   .badge { border: 1px solid #ccc; background: none !important; }
-}
-@media (max-width: 560px) {
-  .ex-scheme { font-size: 19px; }
-  .hist-date { min-width: 48px; }
-  .att { grid-template-columns: 52px repeat(7, 1fr); }
 }
 </style>
 </head>
@@ -310,7 +304,6 @@ table.data th { color: var(--muted); font-weight: 500; }
       <button data-tab="today">Тренировки</button>
       <button data-tab="history">История</button>
       <button data-tab="progress">Прогресс</button>
-      <button data-tab="claude">Тренер</button>
       <button data-tab="settings">Данные</button>
     </nav>
   </div>
@@ -333,7 +326,7 @@ const UNDO_KEY = 'workoutApp.undo.v1';   // снимок данных до по�
 const GH_KEY = 'workoutApp.github.v1';   // настройки автобэкапа в GitHub (токен хранится только здесь, в бэкап не попадает)
 
 // Базовый профиль (приложение однопользовательское — меняется прямо здесь).
-// Поля из PROFILE_FIELDS тренер (Claude) может обновлять через profile_update в ответе, а я — вручную на вкладке «Данные».
+// Поля из PROFILE_FIELDS тренер может обновлять через profile_update в ответе, а я — вручную на вкладке «Данные».
 const PROFILE = {
   sex: 'мужчина',
   birthDate: '1994-01-04',
@@ -497,7 +490,7 @@ function undoImport() {
 /* =====================================================================
    Автобэкап в GitHub: после каждого сохранения данных (тренировка, ответ тренера, правка, откат)
    приложение сохраняет части снимка одним коммитом через GitHub API.
-   Рядом приложение кладёт задание тренера для отдельного проекта Claude (coach-prompt.md и папка coach/), а при открытии забирает
+   Рядом приложение кладёт задание тренера для отдельного проекта (coach-prompt.md и папка coach/), а при открытии забирает
    изменения: данные с другого устройства и ответ тренера (coach-answer.json), который тот коммитит сам.
    ===================================================================== */
 const GH_DEFAULT_PATH = 'backup';
@@ -880,7 +873,7 @@ const yearsWord = (n) => n % 10 === 1 && n % 100 !== 11 ? 'год' : [2, 3, 4].i
 function profile() {
   return { ...PROFILE, ...((state && state.profileEdits) || {}) };
 }
-// Изменения профиля из ответа Claude (profile_update) или ручной правки. Возвращает список применённых изменений.
+// Изменения профиля из ответа тренера (profile_update) или ручной правки. Возвращает список применённых изменений.
 function applyProfileUpdate(upd, by, reason) {
   if (!upd || typeof upd !== 'object') return [];
   const cur = profile();
@@ -980,14 +973,13 @@ function setTab(tab) { ui.tab = tab; saveUi(); render(); window.scrollTo(0, 0); 
 $('#tabs').addEventListener('click', (e) => { const b = e.target.closest('button[data-tab]'); if (b) setTab(b.dataset.tab); });
 
 function render() {
-  if (ui.tab === 'log' && !(draft && draft.id)) ui.tab = 'claude';
+  if (ui.tab === 'log' && !(draft && draft.id)) ui.tab = 'history';
   renderSyncStatus();
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === ui.tab));
-  const active = $('#tabs button.active'); if (active) active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   const done = state.history.filter(h => h.status === 'done').length;
   const bw = latestBodyweight();
   $('#brandSub').textContent = `${done} трен. выполнено${bw ? ` · вес ${bw.value} кг` : ''}`;
-  const views = { today: viewToday, log: viewLog, history: viewHistory, progress: viewProgress, claude: viewClaude, settings: viewSettings };
+  const views = { today: viewToday, log: viewEditLog, history: viewHistory, progress: viewProgress, settings: viewSettings };
   $('#app').innerHTML = (views[ui.tab] || viewToday)();
   if (ui.tab === 'progress') mountChart();
 }
@@ -1198,10 +1190,9 @@ function viewToday() {
   if (!plan && !state.history.length) {
     return `<div class="card empty">
       <h2>Данных пока нет</h2>
-      <p>Загрузите стартовые данные (текущая программа и план первой тренировки) или подключите тренера в проекте Claude.</p>
+      <p>Загрузите стартовые данные (текущая программа и план первой тренировки) или подключите GitHub на вкладке «Данные».</p>
       <div class="row" style="justify-content:center">
         <button class="btn primary" data-act="load-seed">Загрузить стартовые данные</button>
-        <button class="btn" data-act="goto" data-tab="claude">Тренер</button>
       </div>
     </div>`;
   }
@@ -1214,8 +1205,7 @@ function viewToday() {
   }
   if (!plan) {
     html += `<div class="card empty"><h3>Плана на следующую тренировку нет</h3>
-      <p>Обсудите тренировку в проекте Claude «Тренер»: план появится здесь, когда тренер запишет ответ.</p>
-      <button class="btn primary" data-act="goto" data-tab="claude">Перейти к тренеру</button></div>`;
+      <p>Обсудите тренировку в чате с тренером. После синхронизации с GitHub план появится здесь.</p></div>`;
     return html;
   }
   const used = state.history.some(h => h.planId === plan.id);
@@ -1332,7 +1322,7 @@ function foldsHtml(plan, brief) {
 }
 
 /* =====================================================================
-   Правка записи. Новая тренировка описывается свободным текстом на вкладке «Тренер»,
+   Правка записи. Новая тренировка описывается свободным текстом в чате с тренером,
    ручная форма осталась только для правки уже сохранённых записей из «Истории».
    ===================================================================== */
 function planText(ex) {
@@ -1378,15 +1368,13 @@ function wishesHtml(d) {
 }
 function bodySectionHtml(d) {
   return `<div class="grid2">
-      <label class="f">Мой вес сегодня, кг<input type="number" inputmode="decimal" min="0" step="0.1" data-f="bodyweight" value="${esc(d.bodyweight ?? '')}" placeholder="${esc(latestBodyweight()?.value ?? PROFILE.startWeight)}"></label>
+      <label class="f">Мой вес сегодня, кг<input type="number" min="0" step="0.1" data-f="bodyweight" value="${esc(d.bodyweight ?? '')}" placeholder="${esc(latestBodyweight()?.value ?? PROFILE.startWeight)}"></label>
     </div>
     <label class="f">Другие уточнения: питание, сон, стресс, поясница<textarea data-f="extras">${esc(d.extras || '')}</textarea></label>
     ${wishesHtml(d)}`;
 }
 
 // Отдельной вкладки нет: «log» открывается только для правки записи из «Истории».
-function viewLog() { return draft && draft.id ? viewEditLog() : viewClaude(); }
-
 function viewEditLog() {
   const d = draft;
   let html = `<h2>Редактирование записи</h2>
@@ -1427,8 +1415,8 @@ function viewEditLog() {
         <table class="sets-table"><thead><tr><th>#</th><th>${ex.unit === 'sec' ? 'Секунды' : 'Повторы'}</th><th>Вес, кг</th><th title="Разминочный подход">Р</th><th title="Подход выполнен">✓</th><th></th></tr></thead><tbody>
         ${ex.sets.map((s, j) => `<tr${s.warmup ? ' style="opacity:.6"' : ''}>
           <td>${j + 1}</td>
-          <td><input type="number" inputmode="numeric" min="0" data-ex="${i}" data-set="${j}" data-k="reps" value="${esc(s.reps ?? '')}"></td>
-          <td><input type="number" inputmode="decimal" min="0" step="0.5" data-ex="${i}" data-set="${j}" data-k="weight" value="${esc(s.weight ?? '')}" placeholder="кг"></td>
+          <td><input type="number" min="0" data-ex="${i}" data-set="${j}" data-k="reps" value="${esc(s.reps ?? '')}"></td>
+          <td><input type="number" min="0" step="0.5" data-ex="${i}" data-set="${j}" data-k="weight" value="${esc(s.weight ?? '')}" placeholder="кг"></td>
           <td class="chk"><input type="checkbox" data-ex="${i}" data-set="${j}" data-k="warmup" ${s.warmup ? 'checked' : ''}></td>
           <td class="chk"><input type="checkbox" data-ex="${i}" data-set="${j}" data-k="done" ${s.done !== false ? 'checked' : ''}></td>
           <td style="width:34px"><button class="btn icon sm" title="Удалить подход" data-act="del-set" data-ex="${i}" data-set="${j}">−</button></td>
@@ -1541,11 +1529,11 @@ function viewHistory() {
     if (h.notes) html += `<div class="small" style="margin-top:6px"><i>${esc(h.notes)}</i></div>`;
     if (h.extras) html += `<div class="small muted" style="margin-top:4px">Уточнения: ${esc(h.extras)}</div>`;
     html += wishItems(h).map(w => `<div class="small" style="margin-top:4px">💬 ${esc(w.text)}${w.insist ? ' <span class="badge warn">настаиваю</span>' : ''}</div>`).join('');
-    if (h.assumptions && h.assumptions.length) html += `<div class="callout" style="margin-top:6px"><h4>Как Claude понял описание — проверьте</h4>${h.assumptions.map(a => `<div class="small">• ${esc(a)}</div>`).join('')}</div>`;
+    if (h.assumptions && h.assumptions.length) html += `<div class="callout" style="margin-top:6px"><h4>Как тренер понял описание — проверьте</h4>${h.assumptions.map(a => `<div class="small">• ${esc(a)}</div>`).join('')}</div>`;
     if (h.report) html += `<details style="margin-top:6px"><summary>Моё описание тренировки</summary><div class="small" style="margin-top:4px;white-space:pre-wrap">${esc(h.report)}</div></details>`;
     const p = h.planId && plansById[h.planId];
     if (p && (p.summary || p.recommendation)) {
-      html += `<details style="margin-top:6px"><summary>План и рекомендация Claude к этой тренировке</summary>
+      html += `<details style="margin-top:6px"><summary>План и рекомендация тренера к этой тренировке</summary>
         <div class="small" style="margin-top:4px">${p.recommendation ? esc(p.recommendation) : ''}</div></details>`;
     }
     if (!ghOn()) html += `<div class="row" style="margin-top:8px">
@@ -1830,7 +1818,7 @@ function mountChart() {
   const el = $('#chart'); if (!el) return;
   const data = chartPoints(ui.progressEx);
   if (data.length < 2) { el.innerHTML = `<p class="small muted">Для графика нужно минимум две записи${ui.progressEx === BODYWEIGHT ? ' с весом тела' : ' с этим упражнением'}.</p>`; return; }
-  const W = Math.max(300, Math.round(el.clientWidth || 640)), H = Math.round(Math.min(260, Math.max(200, W * 0.45))), m = { l: 46, r: 18, t: 24, b: 26 };
+  const W = el.clientWidth, H = 260, m = { l: 46, r: 18, t: 24, b: 26 };
   const t0 = parseIso(data[0].date).getTime(), t1 = parseIso(data[data.length - 1].date).getTime();
   const vals = data.map(d => d.value);
   let lo = Math.min(...vals), hi = Math.max(...vals);
@@ -1872,8 +1860,6 @@ function mountChart() {
   };
   const hit = $('#hit');
   hit.addEventListener('mousemove', e => move(e.clientX));
-  hit.addEventListener('touchstart', e => move(e.touches[0].clientX), { passive: true });
-  hit.addEventListener('touchmove', e => move(e.touches[0].clientX), { passive: true });
   hit.addEventListener('mouseleave', () => { tip.style.display = 'none'; cross.style.display = 'none'; });
 }
 function niceTicks(lo, hi, n) {
@@ -1884,7 +1870,7 @@ function niceTicks(lo, hi, n) {
 }
 
 /* =====================================================================
-   Вкладка «Тренер» — промпт тренера и импорт итогового JSON
+   Задание тренера и импорт итогового JSON
    ===================================================================== */
 function planLine(ex) {
   if (isStage(ex)) return `${num(ex.duration_min) || 5} мин${ex.notes ? `: ${ex.notes}` : ''}`;
@@ -1895,9 +1881,9 @@ function planLine(ex) {
   return parts.join(', ');
 }
 
-// Промпт для отдельного проекта Claude (файл coach-prompt.md в репозитории бэкапа): мой текст о тренировке
+// Промпт для отдельного проекта (файл coach-prompt.md в репозитории бэкапа): мой текст о тренировке
 // приходит в чат, а финальный JSON тренер сам коммитит в coach-answer.json.
-// Задание тренера для отдельного проекта Claude — несколько файлов в репозитории бэкапа: короткий вход (coach-prompt.md),
+// Задание тренера для отдельного проекта — несколько файлов в репозитории бэкапа: короткий вход (coach-prompt.md),
 // данные (coach/data.md), правила каждой из шести стадий и правила финала. Тренер читает файл стадии перед этой стадией,
 // вывод по истории ведёт сам в coach/dossier.md, а финальный JSON коммитит в coach-answer.json. Возвращает { путь: текст }.
 function buildCoachFiles(count) {
@@ -2053,7 +2039,7 @@ function buildCoachFiles(count) {
     L.push('');
   }
 
-  // Описание прошедшей тренировки свободным текстом приходит в чат — Claude разбирает его в completed_workout.
+  // Описание прошедшей тренировки свободным текстом приходит в чат — тренер разбирает его в completed_workout.
   sec('report');
   L.push(`## Как прошла тренировка`);
   L.push(`Мой текст о прошедшей тренировке я пришлю в чате — это и есть «мой текст „Как прошла тренировка“» во всех правилах здесь. Пишу свободно. Номера упражнений — из «Последнего выданного плана» в \`${COACH_DATA_PATH}\` (1 — разминка, дальше 2, 3…, части суперсета 5А, 5Б, последний номер — заминка). Там же мои пожелания к следующей тренировке, то, на чём я настаиваю, и вопросы к тебе по тренировке и упражнениям.`);
@@ -2523,31 +2509,6 @@ function buildCoachFiles(count) {
   return out;
 }
 
-function viewClaude() {
-  const plan = currentPlan();
-  const flat = plan ? flatExercises(plan) : [];
-  const inboxAt = state.coachInbox ? fmtStamp(state.coachInbox.at) : '';
-  return `<h2>Тренер</h2>
-  ${undoHtml()}
-  <div class="card">
-    <h3>Тренер в проекте Claude</h3>
-    ${ghOn() ? `<p class="small" style="margin-top:0">Опишите тренировку в чате проекта по номерам упражнений ниже, обсудите план и напишите «финал». Тренер запишет ответ в <code>${GH_INBOX_PATH}</code>, приложение загрузит его при открытии или обновлении страницы: тренировка попадёт в историю, новый план — на главную вкладку.</p>
-      <p class="small muted">Задание тренера в ${esc(gh.repo)}: <a href="https://github.com/${esc(gh.repo)}/blob/HEAD/${GH_PROMPT_PATH}" target="_blank" rel="noopener">${GH_PROMPT_PATH}</a> и правила стадий в папке <a href="https://github.com/${esc(gh.repo)}/tree/HEAD/coach" target="_blank" rel="noopener">coach/</a>; данные (<code>${COACH_DATA_PATH}</code>) обновляются сами после каждого сохранения. Вывод по истории тренер ведёт в <a href="https://github.com/${esc(gh.repo)}/blob/HEAD/${COACH_DOSSIER_PATH}" target="_blank" rel="noopener">${COACH_DOSSIER_PATH}</a>.${inboxAt ? ` Последний ответ тренера загружен ${inboxAt}.` : ''}</p>
-      ${gh.inboxFailed ? `<p class="small" style="color:var(--bad)">⚠ Последний <code>${GH_INBOX_PATH}</code> не загружен: в нём ошибка. Попросите тренера записать его заново.</p>` : ''}
-      ${gh.lastError ? `<p class="small" style="color:var(--bad)">⚠ ${esc(gh.lastError)}</p>` : ''}
-      <button class="btn primary" data-act="gh-sync">Проверить ответ тренера</button>`
-    : `<p class="small" style="margin-top:0">Тренер получает данные и возвращает план через репозиторий автобэкапа. Подключите его на вкладке «Данные» → «Автобэкап в GitHub».</p>
-      <button class="btn primary" data-act="goto" data-tab="settings">Подключить GitHub</button>`}
-  </div>
-  ${flat.length ? `<div class="card"><h3>Номера упражнений</h3>
-    <p class="small muted" style="margin-top:0">План «${esc(plan.title || 'План')}». По этим номерам удобно описывать тренировку тренеру.</p>
-    <div class="small">${flat.map(({ ex, tag, stage }) => `<div><b>${esc(tag)}.</b> ${esc(stage ? stageName(ex) : ex.name)} <span class="muted">— ${esc(stage ? `${num(ex.duration_min) || 5} мин` : planText(ex))}</span></div>`).join('')}</div></div>` : ''}
-  ${state.plans.length > 1 ? `<div class="card"><h3>Предыдущие планы</h3>
-    ${state.plans.slice(0, -1).reverse().slice(0, 10).map(p => `<details style="margin-bottom:6px"><summary>${p.date ? fmtDate(p.date) : ''} — ${esc(p.title || 'План')}</summary>
-      <div class="small" style="margin:4px 0 0 12px">${p.summary ? `<p><b>Итог:</b> ${esc(p.summary)}</p>` : ''}${p.recommendation ? `<p><b>Рекомендация:</b> ${esc(p.recommendation)}</p>` : ''}
-      ${(p.exercises || []).map(ex => `<div>${esc(ex.name || stageName(ex))}: ${esc(planLine(ex))}</div>`).join('')}</div></details>`).join('')}</div>` : ''}`;
-}
-
 function extractJson(text) {
   const fences = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map(m => m[1]);
   const candidates = [...fences.reverse()];
@@ -2623,8 +2584,8 @@ function normalizePlan(o) {
     ]
   };
 }
-// completed_workout из ответа Claude → запись истории. Упражнения плана находятся по номеру (tag),
-// «как в плане» разворачивается в подходы плана, чтобы Claude не переписывал цифры.
+// completed_workout из ответа тренера → запись истории. Упражнения плана находятся по номеру (tag),
+// «как в плане» разворачивается в подходы плана, чтобы тренер не переписывал цифры.
 function normalizeLog(c, plan) {
   const status = STATUS[c.status] ? c.status : 'done';
   const byTag = Object.fromEntries((plan ? flatExercises(plan) : []).map(f => [f.tag, f]));
@@ -2846,7 +2807,7 @@ function applyCoachAnswer({ entry, upd, plan, request, issues }, inbox = '') {
       tab: entry ? 'history' : 'settings' };
   }
   if (changes.length) plan.profile_changes = changes;
-  // Пожелания без описания тренировки Claude возвращает отдельно в request.
+  // Пожелания без описания тренировки тренер возвращает отдельно в request.
   if (request) {
     plan.request = request;
     state.requests = [...(state.requests || []), { date: todayIso(), ...request, ...(inbox ? { inbox } : {}) }];
@@ -2857,7 +2818,7 @@ function applyCoachAnswer({ entry, upd, plan, request, issues }, inbox = '') {
     tab: entry && entry.assumptions.length ? 'history' : 'today' };
 }
 /* =====================================================================
-   Ответ тренера из отдельного проекта Claude: тренер коммитит финальный JSON в coach-answer.json
+   Ответ тренера из отдельного проекта: тренер коммитит финальный JSON в coach-answer.json
    репозитория бэкапа, приложение загружает его при открытии страницы.
    ===================================================================== */
 // Убирает из данных всё, что внёс прошлый ответ из GitHub. false — убрать нельзя: по его плану уже есть тренировка.
@@ -2951,7 +2912,7 @@ function viewSettings() {
       ${field('recommendations', 'Рекомендации тренера', P.recommendations)}
       ${field('coachErrors', 'Журнал ошибок тренера', P.coachErrors)}
     </table>
-    <p class="small muted" style="margin-bottom:0">Эти данные уходят в каждый промпт тренера. Тренер (Claude) может обновлять их сам: если в его ответе есть <code>profile_update</code>, изменения применятся при загрузке его ответа. Вес тела указывайте в описании тренировки, когда захотите.</p>
+    <p class="small muted" style="margin-bottom:0">Эти данные уходят в каждый промпт тренера. Тренер может обновлять их сам: если в его ответе есть <code>profile_update</code>, изменения применятся при загрузке его ответа. Вес тела указывайте в описании тренировки, когда захотите.</p>
     ${log.length ? `<details class="small" style="margin-top:8px"><summary>История изменений (${log.length})</summary>
       ${[...log].reverse().slice(0, 30).map(x => `<div style="margin-top:6px"><b>${fmtDate(x.date)}</b> · ${esc(PROFILE_LABELS[x.field] || x.field)} · ${x.by === 'coach' ? 'тренер' : 'вручную'}${x.reason ? ` — ${esc(x.reason)}` : ''}
         <div class="muted">было: ${esc(x.from ?? '—') || '—'}</div><div>стало: ${esc(x.to ?? '—') || '—'}</div></div>`).join('')}</details>` : ''}
@@ -2970,7 +2931,7 @@ function viewSettings() {
     <p class="small" style="margin-top:0">Приложение сохраняет планы, профиль и материалы тренера в папку <code>${esc(gh.path)}</code> вашего репозитория. Каждая версия остаётся в истории git.</p>
     <p class="small">${ghStatusHtml()}</p>
     ${ghOn() ? `<p class="small muted">Репозиторий: <a href="https://github.com/${esc(gh.repo)}/commits/HEAD/${esc(gh.path)}" target="_blank" rel="noopener">${esc(gh.repo)}</a></p>
-    <p class="small">При открытии приложение читает историю и загружает ответ тренера из <code>${GH_INBOX_PATH}</code>, а рядом кладёт задание тренера для отдельного проекта Claude: <code>${GH_PROMPT_PATH}</code> и файлы стадий в папке <code>coach/</code>.${state.coachInbox ? ` Последний ответ тренера из GitHub загружен ${fmtStamp(state.coachInbox.at)}.` : ''}${gh.inboxFailed ? ` <span style="color:var(--bad)">⚠ Последний <code>${GH_INBOX_PATH}</code> не загружен: в нём ошибка. Попросите тренера записать его заново.</span>` : ''}</p>
+    <p class="small">При открытии приложение читает историю и загружает ответ тренера из <code>${GH_INBOX_PATH}</code>, а рядом кладёт задание тренера для отдельного проекта: <code>${GH_PROMPT_PATH}</code> и файлы стадий в папке <code>coach/</code>.${state.coachInbox ? ` Последний ответ тренера из GitHub загружен ${fmtStamp(state.coachInbox.at)}.` : ''}${gh.inboxFailed ? ` <span style="color:var(--bad)">⚠ Последний <code>${GH_INBOX_PATH}</code> не загружен: в нём ошибка. Попросите тренера записать его заново.</span>` : ''}</p>
     <div class="row">
       <button class="btn primary" data-act="gh-push">Отправить сейчас</button>
       <button class="btn" data-act="gh-sync">Проверить GitHub</button>
@@ -3419,7 +3380,6 @@ document.addEventListener('click', async (e) => {
   const i = b.dataset.ex !== undefined ? +b.dataset.ex : null;
   const j = b.dataset.set !== undefined ? +b.dataset.set : null;
   switch (act) {
-    case 'goto': setTab(b.dataset.tab); break;
     case 'set-status':
       draft.status = b.dataset.status;
       if (draft.status === 'done' && !draft.exercises.length) {
@@ -3524,7 +3484,6 @@ document.addEventListener('change', (e) => {
   if (ui.tab === 'log' && (el.dataset.k === 'unit' || el.dataset.k === 'warmup')) render();
 });
 
-let resizeT; window.addEventListener('resize', () => { clearTimeout(resizeT); resizeT = setTimeout(() => { if (ui.tab === 'progress') mountChart(); }, 150); });
 // При первом запуске подставляем стартовые данные (текущая программа + первый план).
 if (!state) { state = buildSeed(); save(); } else { migrateRecordIds(); migrateSeedPlan(); }
 render();
