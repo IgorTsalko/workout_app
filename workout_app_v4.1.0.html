@@ -74,19 +74,18 @@ header.top {
 .sync-status { margin-top: 4px; }
 .sync-status .ok { color: var(--good); }
 .sync-status .warning { color: var(--warn); }
-.sync-dialog {
-  color: var(--text); background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius); padding: 18px 22px; max-width: calc(100% - 32px);
-}
-.sync-dialog::backdrop { background: rgba(0,0,0,.5); }
-html:has(.sync-dialog[open]) { overflow: hidden; }
-.sync-dialog [role="status"] { display: flex; align-items: center; gap: 12px; }
+.sync-status .checking { color: var(--accent); }
 .sync-spinner {
-  flex: none; width: 20px; height: 20px; border: 2px solid var(--border);
-  border-top-color: var(--accent); border-radius: 50%; animation: sync-spin .8s linear infinite;
+  display: inline-block; vertical-align: -2px; margin-right: 6px;
+  width: 13px; height: 13px; border: 2px solid var(--border);
+  border-top-color: currentColor; border-radius: 50%; animation: sync-spin .8s linear infinite;
 }
+.sync-status .ok::before { content: '✓ '; }
+.sync-status .warning::before { content: '⚠ '; }
+.sync-status .ok { display: inline-block; animation: sync-done .55s ease-out; }
+@keyframes sync-done { from { opacity: .4; transform: translateY(3px); } }
 @keyframes sync-spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .sync-spinner { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .sync-spinner, .sync-status .ok { animation: none; } }
 nav.tabs { display: flex; gap: 2px; margin-top: 8px; }
 nav.tabs button {
   border: 0; background: none; color: var(--text-2); font: inherit;
@@ -309,9 +308,6 @@ table.data th { color: var(--muted); font-weight: 500; }
   </div>
 </header>
 <main id="app"></main>
-<dialog class="sync-dialog no-print" id="syncDialog" aria-labelledby="syncLabel">
-  <div role="status"><span class="sync-spinner" aria-hidden="true"></span><strong id="syncLabel">Синхронизация с GitHub…</strong></div>
-</dialog>
 <div class="toast" id="toast"></div>
 
 <script>
@@ -591,7 +587,9 @@ async function gitJson(suffix, method = 'GET', body) {
   }
   return r.json();
 }
-async function ghView() {
+// Только полная синхронизация учитывает и бэкап, и ответ тренера.
+// Задание зависит от текущей даты даже при неизменном дневнике.
+async function ghView(skipUnchanged = false) {
   const repo = await gitJson(''), branch = repo.default_branch;
   const branchUrl = branch.split('/').map(encodeURIComponent).join('/');
   const r = await ghFetch(gitApi('/git/ref/heads/' + branchUrl));
@@ -599,6 +597,8 @@ async function ghView() {
     return { branch, branchUrl, entries: new Map(), sha: '' };
   if (!r.ok) throw new Error('GitHub: ' + r.status);
   const head = (await r.json()).object.sha;
+  if (skipUnchanged && head && head === gh.syncedHead && gh.coachDay === todayIso() &&
+      !gh.dirty && !gh.inboxFailed && !gh.lastError) return null;
   const base = (await gitJson('/git/commits/' + head)).tree.sha;
   const tree = await gitJson('/git/trees/' + base + '?recursive=1');
   if (tree.truncated) throw new Error('GitHub вернул неполное дерево репозитория');
@@ -665,7 +665,10 @@ async function ghWrite(view, parts, coach) {
   const desired = new Map(Object.entries(coach));
   const prefix = gh.path + '/';
   const indexPath = view.split && !view.dated ? 'manifest.json' : 'state.json';
-  const old = view.split ? JSON.parse(await ghBlob(view, prefix + indexPath)) : null;
+  // Если список файлов прежний, искать удалённые планы и части не нужно.
+  const sameIndex = view.dated && view.entries.get(prefix + indexPath).sha ===
+    await blobSha(JSON.stringify(parts[indexPath], null, 2) + '\n');
+  const old = view.split && !sameIndex ? JSON.parse(await ghBlob(view, prefix + indexPath)) : null;
   if (indexPath === 'manifest.json')
     parts = { ...parts, 'manifest.json': { ...parts['state.json'], format: 1, history: old.history } };
   for (const [path, value] of Object.entries(parts)) {
@@ -693,10 +696,10 @@ async function ghWrite(view, parts, coach) {
       if (!desired.has(full) && view.entries.has(full))
         tree.push({ path: full, sha: null, type: 'blob', mode: '100644' });
     }
-  } else if (view.sha) {
+  } else if (!view.split && view.sha) {
     throw new Error('Требуется перенос старого общего файла в отдельные файлы истории');
   }
-  if (!tree.length) return view.sha;
+  if (!tree.length) return { sha: view.sha, head: view.head };
   const root = await gitJson('/git/trees', 'POST', { base_tree: view.base, tree });
   const result = await gitJson('/git/trees/' + root.sha + '?recursive=1');
   const dir = result.tree.find(e => e.path === gh.path && e.type === 'tree');
@@ -705,7 +708,7 @@ async function ghWrite(view, parts, coach) {
     message: 'Бэкап дневника и задание тренера', parents: [view.head], tree: root.sha
   });
   await gitJson('/git/refs/heads/' + view.branchUrl, 'PATCH', { sha: commit.sha, force: false });
-  return dir.sha;
+  return { sha: dir.sha, head: commit.sha };
 }
 function ghSchedule() {
   if (!ghOn()) return;
@@ -715,11 +718,20 @@ function ghSchedule() {
 async function ghPush(currentView) {
   if (!ghOn()) return false;
   if (ghBusy) { clearTimeout(ghTimer); ghTimer = setTimeout(ghPush, GH_DELAY_MS); return false; }
+  clearTimeout(ghTimer);
   ghBusy = true;
+  renderSyncStatus();
   try {
+    const coachDay = todayIso();
     const body = backupJson(), parts = splitBackup(JSON.parse(body)), coach = coachFiles();
     const view = currentView || await ghView();
-    gh.sha = await ghWrite(view, parts, coach);
+    const result = await ghWrite(view, parts, coach);
+    gh.sha = result.sha;
+    // При отдельной отправке нельзя помечать непрочитанный ответ как полученный.
+    if (currentView || (view.head && view.head === gh.syncedHead)) {
+      gh.syncedHead = result.head;
+      gh.coachDay = coachDay;
+    } else gh.syncedHead = '';
     Object.assign(gh, { dirty: backupJson() !== body, lastOk: new Date().toISOString(), lastError: '' });
     if (!gh.inboxFailed && !gh.dirty) gh.lastSyncOk = gh.lastOk;
     saveGh();
@@ -732,7 +744,7 @@ async function ghPush(currentView) {
   } finally {
     ghBusy = false;
     renderSyncStatus();
-    if (ui.tab === 'settings') render();
+    if (!currentView && ui.tab === 'settings') render();
   }
 }
 const fmtStamp = (iso) => { const t = new Date(iso); return `${t.getDate()} ${MONTHS[t.getMonth()]}, ${pad(t.getHours())}:${pad(t.getMinutes())}`; };
@@ -741,12 +753,16 @@ function renderSyncStatus() {
   if (!ghOn()) { status.textContent = ''; return; }
   const time = gh.lastSyncOk ? ` · Последняя успешная синхронизация: <time datetime="${esc(gh.lastSyncOk)}">${fmtStamp(gh.lastSyncOk)}</time>` : '';
   let label = 'GitHub ещё не синхронизирован', tone = '';
-  if (gh.lastError || gh.inboxFailed) {
+  if (ghBusy) {
+    label = '<span class="sync-spinner" aria-hidden="true"></span>Синхронизация с GitHub…';
+    tone = 'checking';
+  } else if (gh.lastError || gh.inboxFailed) {
     label = gh.lastError ? 'Не удалось синхронизировать с GitHub' : 'Ответ тренера не загружен из GitHub';
     tone = 'warning';
   } else if (gh.dirty) label = 'Есть неотправленные изменения';
   else if (gh.lastSyncOk) { label = 'Данные GitHub актуальны'; tone = 'ok'; }
-  status.innerHTML = `<span class="${tone}">${label}</span>${time}`;
+  const html = `<span class="${tone}">${label}</span>${time}`;
+  if (status.innerHTML !== html) status.innerHTML = html;
 }
 function ghStatusHtml() {
   if (!ghOn()) return '<span class="muted">Не подключено</span>';
@@ -771,8 +787,9 @@ async function ghConnect() {
   }
   clearTimeout(ghTimer);
   const oldSettings = { ...gh };
-  Object.assign(gh, { repo, token, path: folder, legacyPath, sha: '', inboxFailed: '', lastOk: '', lastSyncOk: '', lastError: '' });
+  Object.assign(gh, { repo, token, path: folder, legacyPath, syncedHead: '', coachDay: '', sha: '', inboxFailed: '', lastOk: '', lastSyncOk: '', lastError: '' });
   ghBusy = true;
+  renderSyncStatus();
   try {
     const view = await ghView();
     const remote = await ghReadRemote(view);
@@ -806,14 +823,19 @@ function ghApplyRemote(remote) {
 }
 // При открытии и возврате на вкладку: забираем данные, если их поменяли с другого устройства, и новый ответ тренера
 // из coach-answer.json; затем досылаем своё (несохранённый бэкап, обновлённый промпт тренера).
-async function ghSync(startup = false) {
+async function ghSync() {
   if (!ghOn() || ghBusy) return false;
-  const dialog = $('#syncDialog');
-  dialog.showModal();
   ghBusy = true; ghSyncedAt = Date.now();
-  let msg = '', tab = '', remote;
+  renderSyncStatus();
+  const previousInboxError = gh.inboxFailed;
+  let changed = false;
   try {
-    remote = await ghView();
+    const remote = await ghView(true);
+    if (!remote) {
+      gh.lastSyncOk = new Date().toISOString();
+      saveGh();
+      return true;
+    }
     if (remote.sha !== gh.sha) {
       const data = await ghReadRemote(remote);
       if (!data) throw new Error('В репозитории отсутствует бэкап');
@@ -822,10 +844,11 @@ async function ghSync(startup = false) {
       gh.inboxFailed = '';
       const same = JSON.stringify(next, null, 2) === backupJson();
       if (same || !gh.dirty || confirm(`Данные в GitHub изменились (${next.history.length} записей, ${next.plans.length} планов), а здесь есть неотправленные изменения (${state.history.length} и ${state.plans.length}).\n\n«ОК» — взять данные из GitHub.\n«Отмена» — оставить данные этого браузера и записать их в GitHub (прошлая версия останется в истории репозитория).`)) {
-        if (!same) { state = next; safeSet(STORE_KEY, JSON.stringify(state)); safeDel(UNDO_KEY); msg = `Данные обновлены из GitHub: ${state.history.length} ${plural(state.history.length, 'запись', 'записи', 'записей')}`; }
+        if (!same) { state = next; safeSet(STORE_KEY, JSON.stringify(state)); safeDel(UNDO_KEY); changed = true; }
         Object.assign(gh, { sha: remote.sha, dirty: false });
       } else {
         state.history = next.history;
+        changed = true;
         safeSet(STORE_KEY, JSON.stringify(state));
         gh.sha = remote.sha;
       }
@@ -835,8 +858,8 @@ async function ghSync(startup = false) {
     if (!inbox || inbox.sha === state.coachInbox?.sha) gh.inboxFailed = '';
     if (inbox && inbox.sha !== (state.coachInbox || {}).sha && inbox.sha !== gh.inboxFailed) {
       inbox.text = await ghBlob(remote, GH_INBOX_PATH);
-      try { ({ msg, tab } = applyInbox(inbox)); gh.inboxFailed = ''; }
-      catch (e) { gh.inboxFailed = inbox.sha; msg = `Ответ тренера из GitHub не загружен: ${e.message}`; }
+      try { applyInbox(inbox); gh.inboxFailed = ''; changed = true; }
+      catch (e) { gh.inboxFailed = inbox.sha; toast(`Ответ тренера из GitHub не загружен: ${e.message}`); }
     }
     // Отправка завершает синхронизацию и обновляет время только при успехе.
     ghBusy = false;
@@ -847,9 +870,8 @@ async function ghSync(startup = false) {
     return false;
   } finally {
     ghBusy = false;
-    dialog.close();
-    if (msg) toast(msg);
-    if (tab && !startup) setTab(tab); else if (msg || ui.tab === 'settings') render();
+    if (changed || (ui.tab === 'settings' && previousInboxError !== gh.inboxFailed)) render();
+    else if ($('#ghStatus')) $('#ghStatus').innerHTML = ghStatusHtml();
     renderSyncStatus();
   }
 }
@@ -2929,9 +2951,9 @@ function viewSettings() {
   <div class="card">
     <h3>Автобэкап в GitHub</h3>
     <p class="small" style="margin-top:0">Приложение сохраняет планы, профиль и материалы тренера в папку <code>${esc(gh.path)}</code> вашего репозитория. Каждая версия остаётся в истории git.</p>
-    <p class="small">${ghStatusHtml()}</p>
+    <p id="ghStatus" class="small">${ghStatusHtml()}</p>
     ${ghOn() ? `<p class="small muted">Репозиторий: <a href="https://github.com/${esc(gh.repo)}/commits/HEAD/${esc(gh.path)}" target="_blank" rel="noopener">${esc(gh.repo)}</a></p>
-    <p class="small">При открытии приложение читает историю и загружает ответ тренера из <code>${GH_INBOX_PATH}</code>, а рядом кладёт задание тренера для отдельного проекта: <code>${GH_PROMPT_PATH}</code> и файлы стадий в папке <code>coach/</code>.${state.coachInbox ? ` Последний ответ тренера из GitHub загружен ${fmtStamp(state.coachInbox.at)}.` : ''}${gh.inboxFailed ? ` <span style="color:var(--bad)">⚠ Последний <code>${GH_INBOX_PATH}</code> не загружен: в нём ошибка. Попросите тренера записать его заново.</span>` : ''}</p>
+    <p class="small">При открытии приложение проверяет изменения и при необходимости загружает историю и ответ тренера из <code>${GH_INBOX_PATH}</code>, а рядом кладёт задание тренера для отдельного проекта: <code>${GH_PROMPT_PATH}</code> и файлы стадий в папке <code>coach/</code>.${state.coachInbox ? ` Последний ответ тренера из GitHub загружен ${fmtStamp(state.coachInbox.at)}.` : ''}${gh.inboxFailed ? ` <span style="color:var(--bad)">⚠ Последний <code>${GH_INBOX_PATH}</code> не загружен: в нём ошибка. Попросите тренера записать его заново.</span>` : ''}</p>
     <div class="row">
       <button class="btn primary" data-act="gh-push">Отправить сейчас</button>
       <button class="btn" data-act="gh-sync">Проверить GitHub</button>
@@ -3446,8 +3468,10 @@ document.addEventListener('click', async (e) => {
     }
     case 'export-json': download(`workout-backup-${todayIso()}.json`, JSON.stringify(state, null, 2), 'application/json'); break;
     case 'gh-connect': b.disabled = true; await ghConnect(); break;
-    case 'gh-push': b.disabled = true; toast(await ghPush() ? 'Бэкап отправлен в GitHub' : gh.lastError); break;
-    case 'gh-sync': if (await ghSync()) toast('Проверил GitHub'); break;
+    case 'gh-push':
+      if (ghBusy) break;
+      b.disabled = true; toast(await ghPush() ? 'Бэкап отправлен в GitHub' : gh.lastError); break;
+    case 'gh-sync': await ghSync(); break;
     case 'gh-off':
       if (ghBusy) { toast('Дождитесь окончания синхронизации'); break; }
       if (confirm('Отключить автобэкап в GitHub? Токен удалится из этого браузера, бэкап останется в репозитории.')) {
@@ -3488,8 +3512,7 @@ document.addEventListener('change', (e) => {
 if (!state) { state = buildSeed(); save(); } else { migrateRecordIds(); migrateSeedPlan(); }
 render();
 // Забираем изменения из GitHub (другое устройство, ответ тренера) и досылаем то, что не ушло (не было сети, закрыли вкладку).
-$('#syncDialog').addEventListener('cancel', (e) => e.preventDefault());
-ghSync(true);
+ghSync();
 window.addEventListener('online', () => { if (ghOn() && gh.dirty) ghPush(); });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - ghSyncedAt > GH_RESYNC_MS) ghSync(); });
 </script>
