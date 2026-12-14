@@ -304,7 +304,6 @@ table.data th { color: var(--muted); font-weight: 500; }
       <button data-tab="today">Тренировки</button>
       <button data-tab="history">История</button>
       <button data-tab="progress">Прогресс</button>
-      <button data-tab="coach">Тренер</button>
       <button data-tab="settings">Данные</button>
     </nav>
   </div>
@@ -974,13 +973,13 @@ function setTab(tab) { ui.tab = tab; saveUi(); render(); window.scrollTo(0, 0); 
 $('#tabs').addEventListener('click', (e) => { const b = e.target.closest('button[data-tab]'); if (b) setTab(b.dataset.tab); });
 
 function render() {
-  if (ui.tab === 'log' && !(draft && draft.id)) ui.tab = 'coach';
+  if (ui.tab === 'log' && !(draft && draft.id)) ui.tab = 'history';
   renderSyncStatus();
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === ui.tab));
   const done = state.history.filter(h => h.status === 'done').length;
   const bw = latestBodyweight();
   $('#brandSub').textContent = `${done} трен. выполнено${bw ? ` · вес ${bw.value} кг` : ''}`;
-  const views = { today: viewToday, log: viewLog, history: viewHistory, progress: viewProgress, coach: viewCoach, settings: viewSettings };
+  const views = { today: viewToday, log: viewEditLog, history: viewHistory, progress: viewProgress, settings: viewSettings };
   $('#app').innerHTML = (views[ui.tab] || viewToday)();
   if (ui.tab === 'progress') mountChart();
 }
@@ -1191,10 +1190,9 @@ function viewToday() {
   if (!plan && !state.history.length) {
     return `<div class="card empty">
       <h2>Данных пока нет</h2>
-      <p>Загрузите стартовые данные (текущая программа и план первой тренировки) или настройте обмен с тренером.</p>
+      <p>Загрузите стартовые данные (текущая программа и план первой тренировки) или подключите GitHub на вкладке «Данные».</p>
       <div class="row" style="justify-content:center">
         <button class="btn primary" data-act="load-seed">Загрузить стартовые данные</button>
-        <button class="btn" data-act="goto" data-tab="coach">Тренер</button>
       </div>
     </div>`;
   }
@@ -1207,8 +1205,7 @@ function viewToday() {
   }
   if (!plan) {
     html += `<div class="card empty"><h3>Плана на следующую тренировку нет</h3>
-      <p>Обсудите тренировку в чате с тренером: план появится здесь, когда тренер запишет ответ.</p>
-      <button class="btn primary" data-act="goto" data-tab="coach">Перейти к тренеру</button></div>`;
+      <p>Обсудите тренировку в чате с тренером. После синхронизации с GitHub план появится здесь.</p></div>`;
     return html;
   }
   const used = state.history.some(h => h.planId === plan.id);
@@ -1378,8 +1375,6 @@ function bodySectionHtml(d) {
 }
 
 // Отдельной вкладки нет: «log» открывается только для правки записи из «Истории».
-function viewLog() { return draft && draft.id ? viewEditLog() : viewCoach(); }
-
 function viewEditLog() {
   const d = draft;
   let html = `<h2>Редактирование записи</h2>
@@ -1875,7 +1870,7 @@ function niceTicks(lo, hi, n) {
 }
 
 /* =====================================================================
-   Вкладка «Тренер» — промпт тренера и импорт итогового JSON
+   Задание тренера и импорт итогового JSON
    ===================================================================== */
 function planLine(ex) {
   if (isStage(ex)) return `${num(ex.duration_min) || 5} мин${ex.notes ? `: ${ex.notes}` : ''}`;
@@ -2512,31 +2507,6 @@ function buildCoachFiles(count) {
   ].join('\n\n') + '\n';
 
   return out;
-}
-
-function viewCoach() {
-  const plan = currentPlan();
-  const flat = plan ? flatExercises(plan) : [];
-  const inboxAt = state.coachInbox ? fmtStamp(state.coachInbox.at) : '';
-  return `<h2>Тренер</h2>
-  ${undoHtml()}
-  <div class="card">
-    <h3>Обмен с тренером</h3>
-    ${ghOn() ? `<p class="small" style="margin-top:0">Опишите тренировку в чате проекта по номерам упражнений ниже, обсудите план и напишите «финал». Тренер запишет ответ в <code>${GH_INBOX_PATH}</code>, приложение загрузит его при открытии или обновлении страницы: тренировка попадёт в историю, новый план — на главную вкладку.</p>
-      <p class="small muted">Задание тренера в ${esc(gh.repo)}: <a href="https://github.com/${esc(gh.repo)}/blob/HEAD/${GH_PROMPT_PATH}" target="_blank" rel="noopener">${GH_PROMPT_PATH}</a> и правила стадий в папке <a href="https://github.com/${esc(gh.repo)}/tree/HEAD/coach" target="_blank" rel="noopener">coach/</a>; данные (<code>${COACH_DATA_PATH}</code>) обновляются сами после каждого сохранения. Вывод по истории тренер ведёт в <a href="https://github.com/${esc(gh.repo)}/blob/HEAD/${COACH_DOSSIER_PATH}" target="_blank" rel="noopener">${COACH_DOSSIER_PATH}</a>.${inboxAt ? ` Последний ответ тренера загружен ${inboxAt}.` : ''}</p>
-      ${gh.inboxFailed ? `<p class="small" style="color:var(--bad)">⚠ Последний <code>${GH_INBOX_PATH}</code> не загружен: в нём ошибка. Попросите тренера записать его заново.</p>` : ''}
-      ${gh.lastError ? `<p class="small" style="color:var(--bad)">⚠ ${esc(gh.lastError)}</p>` : ''}
-      <button class="btn primary" data-act="gh-sync">Проверить ответ тренера</button>`
-    : `<p class="small" style="margin-top:0">Тренер получает данные и возвращает план через репозиторий автобэкапа. Подключите его на вкладке «Данные» → «Автобэкап в GitHub».</p>
-      <button class="btn primary" data-act="goto" data-tab="settings">Подключить GitHub</button>`}
-  </div>
-  ${flat.length ? `<div class="card"><h3>Номера упражнений</h3>
-    <p class="small muted" style="margin-top:0">План «${esc(plan.title || 'План')}». По этим номерам удобно описывать тренировку тренеру.</p>
-    <div class="small">${flat.map(({ ex, tag, stage }) => `<div><b>${esc(tag)}.</b> ${esc(stage ? stageName(ex) : ex.name)} <span class="muted">— ${esc(stage ? `${num(ex.duration_min) || 5} мин` : planText(ex))}</span></div>`).join('')}</div></div>` : ''}
-  ${state.plans.length > 1 ? `<div class="card"><h3>Предыдущие планы</h3>
-    ${state.plans.slice(0, -1).reverse().slice(0, 10).map(p => `<details style="margin-bottom:6px"><summary>${p.date ? fmtDate(p.date) : ''} — ${esc(p.title || 'План')}</summary>
-      <div class="small" style="margin:4px 0 0 12px">${p.summary ? `<p><b>Итог:</b> ${esc(p.summary)}</p>` : ''}${p.recommendation ? `<p><b>Рекомендация:</b> ${esc(p.recommendation)}</p>` : ''}
-      ${(p.exercises || []).map(ex => `<div>${esc(ex.name || stageName(ex))}: ${esc(planLine(ex))}</div>`).join('')}</div></details>`).join('')}</div>` : ''}`;
 }
 
 function extractJson(text) {
@@ -3410,7 +3380,6 @@ document.addEventListener('click', async (e) => {
   const i = b.dataset.ex !== undefined ? +b.dataset.ex : null;
   const j = b.dataset.set !== undefined ? +b.dataset.set : null;
   switch (act) {
-    case 'goto': setTab(b.dataset.tab); break;
     case 'set-status':
       draft.status = b.dataset.status;
       if (draft.status === 'done' && !draft.exercises.length) {
